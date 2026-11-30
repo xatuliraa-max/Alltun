@@ -1006,7 +1006,7 @@ async def on_message_edit(before, after):
 # 24. MAIN COMMAND SYSTEM (no prefix)
 # =========================================================
 
-COMMAND_WORDS = ["safika", "mute", "unmute", "bfra", "unban", "lock", "unlock"]
+COMMAND_WORDS = ["safika", "mute", "unmute", "bfra", "unban", "lock", "unlock", "tmm", "untmm"]
 
 
 _MENTION_RX = re.compile(r"^<@!?(\d+)>$")
@@ -1016,6 +1016,7 @@ _DUR_RX = re.compile(
     r"h|hr|hrs|hour|hours|d|day|days|w|week|weeks)$", re.I)
 _DUR_MULT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 MAX_MUTE_SECONDS = 365 * 86400
+MAX_TIMEOUT_SECONDS = 28 * 86400      # سنووری Discord بۆ Timeout
 
 
 def parse_duration(token):
@@ -1034,10 +1035,11 @@ def parse_mod_command(content, wm):
     """STRICT command parser.
 
     The message must contain ONLY the command word, plus mentions / ids
-    (and a duration for mute).  Any other word -> not a command at all.
+    (and a duration for mute / timeout).  Any other word -> not a command at all.
         mute @k          mute @k 6h        mute            (reply)   mute 30m (reply)
         unmute @k        bfra @k           unban 1234567890123456
         safika 10        safika10          lock              unlock
+        tmm @k 40m       tmm 40m (reply)   untmm @k
     Returns None or a dict(command, ids, amount, seconds, label).
     """
     ids, rest = [], []
@@ -1075,8 +1077,9 @@ def parse_mod_command(content, wm):
         return info
     if len(rest) >= 2:
         dur = parse_duration(rest[-1])
-        if dur and wm.get(" ".join(rest[:-1])) == "mute":
-            info["command"] = "mute"
+        key = wm.get(" ".join(rest[:-1]))
+        if dur and key in ("mute", "timeout"):
+            info["command"] = key
             info["seconds"], info["label"] = dur
             return info
     return None
@@ -1098,6 +1101,68 @@ async def resolve_mod_target(message, info):
         if m:
             return m
     return None
+
+
+async def run_timeout_command(message, info):
+    """tmm @کەس 40m  /  untmm @کەس   (وشە و وەڵام لە /change-comod دەگۆڕدرێن)"""
+    removing = info["command"] == "untimeout"
+    # وشەی کۆماندەکە (دەکرێت تاگەکە پێشی نووسرابێت)
+    word = next((w for w in message.content.split()
+                 if mod_word_map(message.guild.id).get(w.lower()) == info["command"]), info["command"])
+
+    async def say(text, **kw):
+        kw.setdefault("allowed_mentions", discord.AllowedMentions(users=True, roles=False, everyone=False))
+        kw["reference"] = message.to_reference(fail_if_not_exists=False)
+        await message.channel.send(text, **kw)
+
+    if not removing:
+        if not info["seconds"]:
+            await say(f"❌ ماوەکە بنووسە، وەک: `{word} @user 40m`", delete_after=6)
+            return
+        if info["seconds"] > MAX_TIMEOUT_SECONDS:
+            await say("❌ Timeout زۆرترین ماوەی 28 ڕۆژە (`28d`).", delete_after=6)
+            return
+
+    # تاگ/ئایدی نووسراو پێشترە لە کەسی ڕیپلەیکراو
+    if info["ids"]:
+        target = message.guild.get_member(info["ids"][0])
+        if target is None:
+            try:
+                target = await message.guild.fetch_member(info["ids"][0])
+            except Exception:
+                target = None
+    else:
+        target = await get_target_member(message)
+    if not target:
+        await say(f"❌ کەسەکە تاگ بکە یان ڕیپلەی بکە: `{word} @user`", delete_after=6)
+        return
+
+    err = hierarchy_error(message.author, target) or block_reason(message.guild, target, "moderate_members")
+    if not err and target.guild_permissions.administrator:
+        err = "❌ Discord ڕێگە نادات Administrator تایمئاوت بکرێت."
+    if err:
+        await say(err, delete_after=15)
+        return
+
+    try:
+        if removing:
+            if not target.is_timed_out():
+                await say("❌ ئەم کەسە Time out نییە.", delete_after=6)
+                return
+            await target.timeout(None, reason=f"Timeout removed by {message.author}")
+        else:
+            await target.timeout(datetime.timedelta(seconds=info["seconds"]),
+                                 reason=f"Timed out by {message.author}")
+        text = mod_text(message.guild.id, info["command"], target.mention, info["label"] or "")
+        await say(text)
+    except discord.Forbidden:
+        await message.channel.send(
+            "❌ بۆتەکە مۆڵەتی Moderate Members (Timeout Members) ی نییە، یان ڕۆڵی لە خوار ئەو کەسەیە.",
+            delete_after=10
+        )
+    except Exception as e:
+        print(f"timeout error: {e}", flush=True)
+        await message.channel.send("❌ هەڵەیەک ڕوویدا، دووبارە هەوڵ بدەوە.", delete_after=8)
 
 
 # ---- timed mute: end times are saved in config, so they survive restarts ----
@@ -1259,6 +1324,18 @@ async def on_message(message):
         except Exception as e:
             print(f"unmute error: {e}")
             await message.channel.send(f"❌ هەڵە: {e}", delete_after=8)
+        return
+
+    # ---------------- TIMEOUT / UNTIMEOUT ----------------
+    if command in ("timeout", "untimeout"):
+        has_target = bool(info["ids"] or message.reference)
+        # وشەکە بە تەنها (بێ تاگ، ڕیپلەی و ماوە) = چاتی ئاسایی
+        if not has_target and not info["seconds"]:
+            return
+        if not has_cmd_access(message.author, "mute"):
+            await deny_message(message)
+            return
+        await run_timeout_command(message, info)
         return
 
     # ---------------- BFRA ----------------
@@ -6565,6 +6642,7 @@ HELP_TEXT = {
         "**ئەم کۆمانانە بێ `/` ـن، تەنها لە چات بیاننووسە** (تاگی کەسەکە بکە یان ڕیپلەی نامەکەی بکە)\n\n"
         "🔇 **`mute @کەس`**\n└ ئەندام Mute دەکات: ڕۆڵی Muted دەدرێت و نامەکانی دەسڕدرێنەوە.\n"
         "🔊 **`unmute @کەس`**\n└ Mute لادەبات.\n"
+        "⏳ **`tmm @کەس 40m`** ⋅ ✅ **`untmm @کەس`**\n└ Timeout دەکات و لایدەبات (تا 28d).\n"
         "🔨 **`bfra @کەس`**\n└ ئەندام Ban دەکات (دەردەچێت لە سێرڤەر).\n"
         "♻️ **`unban ئایدی`**\n└ Ban لادەبات، ئایدی ئەندامەکە بنووسە، وەک `unban 123456789012345678`.\n"
         "🧹 **`safika 10`**\n└ ژمارەیەک نامە دەسڕێتەوە لە کەناڵەکە (تا 1000).\n"
@@ -7356,12 +7434,14 @@ except Exception:
     PIL_OK = False
     print("⚠ Pillow نییە - ship بێ وێنە کار دەکات. لە requirements.txt بنووسە: Pillow", flush=True)
 
-MOD_KEYS = ("mute", "unmute", "bfra", "unban")
+MOD_KEYS = ("mute", "unmute", "bfra", "unban", "timeout", "untimeout")
 MOD_DEFAULTS = {
     "mute":   ("mute",   "damt daxaa {user}"),
     "unmute": ("unmute", "xwa xerm bnwse dllm basha aqllba amjara {user}"),
     "bfra":   ("bfra",   "Frenraa✈️ {user}"),
     "unban":  ("unban",  "✅ Unban کرا."),
+    "timeout":   ("tmm",   "{user} {time} Time out bu"),
+    "untimeout": ("untmm", "{user} Time outi ladra"),
 }
 
 
@@ -7370,9 +7450,9 @@ def mod_word_map(gid):
     return {(w.get(k) or MOD_DEFAULTS[k][0]).lower(): k for k in MOD_KEYS}
 
 
-def mod_text(gid, key, user=""):
+def mod_text(gid, key, user="", duration=""):
     t = cfg(gid)["mod_texts"].get(key) or MOD_DEFAULTS[key][1]
-    return t.replace("{user}", user)
+    return t.replace("{user}", user).replace("{time}", duration)
 
 
 # ---------------------------------------------------------
@@ -7429,7 +7509,7 @@ bot.add_listener(timed_mute_start, "on_ready")
 def comod_embed(guild):
     c = cfg(guild.id)
     e = discord.Embed(title="⚙️ /change-comod", color=discord.Color.blurple(),
-                      description="کۆماندێک هەڵبژێرە بۆ گۆڕینی وشەکەی و وەڵامەکەی.\n`{user}` = کەسەکە (mention)")
+                      description="کۆماندێک هەڵبژێرە بۆ گۆڕینی وشەکەی و وەڵامەکەی.\n`{user}` = کەسەکە (mention)\n`{time}` = ماوەی Timeout، وەک 40m")
     for k in MOD_KEYS:
         word = c["mod_words"].get(k) or MOD_DEFAULTS[k][0]
         text = c["mod_texts"].get(k) or MOD_DEFAULTS[k][1]
@@ -7444,7 +7524,7 @@ class ComodModal(discord.ui.Modal):
         c = cfg(guild.id)
         self.word = discord.ui.TextInput(label="وشەی کۆماندەکە (بەتاڵ = دیفەڵت)", required=False, max_length=30,
                                          default=c["mod_words"].get(key) or MOD_DEFAULTS[key][0])
-        self.text = discord.ui.TextInput(label="وەڵامی بۆتەکە ({user} = کەسەکە)", required=False, max_length=300,
+        self.text = discord.ui.TextInput(label="وەڵام ({user} = کەس ، {time} = ماوە)", required=False, max_length=300,
                                          style=discord.TextStyle.paragraph,
                                          default=c["mod_texts"].get(key) or MOD_DEFAULTS[key][1])
         self.add_item(self.word); self.add_item(self.text)
@@ -7491,7 +7571,7 @@ class ComodView(SecBaseView):
         await interaction.response.edit_message(embed=comod_embed(self.guild), view=ComodView(self.guild, self.author_id))
 
 
-@bot.tree.command(name="change-comod", description="گۆڕینی وشە و وەڵامی mute / unmute / bfra / unban")
+@bot.tree.command(name="change-comod", description="گۆڕینی وشە و وەڵامی mute / bfra / unban / timeout")
 @app_commands.guild_only()
 async def change_comod_cmd(interaction: discord.Interaction):
     if not is_dev(interaction.user):
@@ -7503,7 +7583,17 @@ async def change_comod_cmd(interaction: discord.Interaction):
 # ---------------------------------------------------------
 # /add-commands : کۆماندی تایبەت
 # ---------------------------------------------------------
-CC_ACTIONS = {"give": "پێدانی ڕۆڵ", "remove": "لابردنی ڕۆڵ", "text": "تەنها وەڵام"}
+# - وەڵام تەنها کاتێک دەنێردرێت کە وشەی کۆماندەکە بە تەنها بنووسرێت (بێ وشە یان پیتی زیادە)
+#   تەنها give / remove یان وەڵامی {target} دار دەتوانن تاگ/ئایدی یان ڕیپلەی وەربگرن
+# - کۆماندی بە بۆکس: ئیمبدی خۆت بە وێنە، یان کۆپی نامەیەک (وەک /song-texts)
+# - دەسەڵات: Owner / Developer دەتوانن ڕۆڵ و کەس دیاری بکەن بۆ بەکارهێنانی /add-commands
+CC_ACTIONS = {"give": "پێدانی ڕۆڵ", "remove": "لابردنی ڕۆڵ", "text": "تەنها وەڵام", "box": "بۆکس (ئیمبد)"}
+CC_MEDIA_DIR = os.path.join(os.path.dirname(CONFIG_FILE) or ".", "cmd_media")
+CC_MAX = 100
+CC_IMG_MAX = 8 * 1024 * 1024
+CC_IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+CC_DISCORD_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+_CC_ID_RE = re.compile(r"<@!?\d{15,22}>|\d{15,22}")
 
 
 def cc2_get(gid, name):
@@ -7513,23 +7603,319 @@ def cc2_get(gid, name):
     return None
 
 
+# ---------- دەسەڵات ----------
+
+def cc_managers(gid):
+    d = cfg(gid).setdefault("cc_managers", {})
+    d.setdefault("roles", [])
+    d.setdefault("users", [])
+    return d
+
+
+def can_manage_cc(member):
+    """Owner + developer + ڕۆڵ/کەسە دیاریکراوەکان"""
+    try:
+        if is_dev(member):
+            return True
+        m = cc_managers(member.guild.id)
+        return member.id in m["users"] or any(r.id in m["roles"] for r in member.roles)
+    except Exception:
+        return False
+
+
+def cc_can_touch(member, rec):
+    """کەسی دیاریکراو ناتوانێت دەستکاری کۆماندێک بکات کە ڕۆڵێکی بەرزتر لە خۆی دەدات"""
+    if is_dev(member) or member.guild_permissions.administrator:
+        return True
+    if rec.get("action") not in ("give", "remove") or not rec.get("role_id"):
+        return True
+    role = member.guild.get_role(rec["role_id"])
+    return role is None or role < member.top_role
+
+
+def cc_name_error(gid, name, old=None):
+    if not name:
+        return "❌ ناوی کۆماندەکە بنووسە."
+    low_words = set(COMMAND_WORDS) | set(LOVE_WORDS) | set(_LOVE_ACTION_WORDS) | set(mod_word_map(gid))
+    if name in low_words:
+        return "❌ ئەم ناوە بۆ کۆمانێکی تری بۆتەکەیە."
+    dup = cc2_get(gid, name)
+    if dup and dup is not old:
+        return "❌ ئەم ناوە پێشتر هەیە."
+    if old is None and len(cfg(gid)["custom_cmds"]) >= CC_MAX:
+        return f"❌ زیاتر لە {CC_MAX} کۆماند نابێت."
+    return None
+
+
+def cc_clean_name(value):
+    return " ".join(value.lower().split())
+
+
+# ---------- فایلەکان ----------
+
+def cc_save_file(gid, data, ext):
+    folder = os.path.join(CC_MEDIA_DIR, str(gid))
+    os.makedirs(folder, exist_ok=True)
+    rel = f"{gid}/{os.urandom(12).hex()}.{ext}"
+    with open(os.path.join(CC_MEDIA_DIR, rel), "wb") as f:
+        f.write(data)
+    return rel
+
+
+def cc_read_file(rel):
+    try:
+        with open(os.path.join(CC_MEDIA_DIR, rel), "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def cc_record_files(rec):
+    paths = set()
+    box = rec.get("box") or {}
+    for k in ("image", "thumb"):
+        if box.get(k):
+            paths.add(box[k]["path"])
+    for part in rec.get("parts") or []:
+        paths.update(f["path"] for f in part.get("files", []))
+    return paths
+
+
+def cc_delete_files(paths):
+    for rel in paths:
+        try:
+            os.remove(os.path.join(CC_MEDIA_DIR, rel))
+        except OSError:
+            pass
+
+
+# ---------- دروستکردنی نامەی بۆکس ----------
+
+def cc_parse_color(text):
+    t = (text or "").strip().lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{6}", t):
+        return int(t, 16)
+    return None
+
+
+def cc_box_embed(box, user_mention=""):
+    """box = داتای بۆکسەکە. وێنەکان وەک attachment://image.ext دەبەسترێنەوە"""
+    def fill(t):
+        return (t or "").replace("{user}", user_mention)
+
+    color = box.get("color")
+    e = discord.Embed(color=0xFFFFFF if color is None else color)
+    if box.get("title"):
+        e.title = fill(box["title"])[:256]
+    if box.get("desc"):
+        e.description = fill(box["desc"])[:4000]
+    if box.get("footer"):
+        e.set_footer(text=box["footer"][:2000])
+    if box.get("image"):
+        e.set_image(url=f"attachment://image.{box['image']['ext']}")
+    if box.get("thumb"):
+        e.set_thumbnail(url=f"attachment://thumb.{box['thumb']['ext']}")
+    return e
+
+
+def cc_box_is_empty(box):
+    return not any(box.get(k) for k in ("title", "desc", "footer", "image", "thumb", "content"))
+
+
+def cc_box_has_embed(box):
+    return any(box.get(k) for k in ("title", "desc", "footer", "image", "thumb"))
+
+
+def cc_box_message(box, user_mention, loader):
+    """kwargs بۆ send. loader(item) -> bytes"""
+    kw = {}
+    content = (box.get("content") or "").replace("{user}", user_mention)
+    if content:
+        kw["content"] = content[:2000]
+    if cc_box_has_embed(box):
+        kw["embed"] = cc_box_embed(box, user_mention)
+    files = []
+    for key in ("image", "thumb"):
+        item = box.get(key)
+        if item:
+            data = loader(item)
+            if data is None:
+                raise FileNotFoundError(key)
+            files.append(discord.File(_io.BytesIO(data), filename=f"{key}.{item['ext']}"))
+    if files:
+        kw["files"] = files
+    return kw
+
+
+def cc_part_message(part):
+    kw = {}
+    if part.get("content"):
+        kw["content"] = part["content"]
+    if part.get("embeds"):
+        kw["embeds"] = [discord.Embed.from_dict(d) for d in part["embeds"]]
+    files = []
+    for f in part.get("files", []):
+        data = cc_read_file(f["path"])
+        if data is None:
+            raise FileNotFoundError(f["path"])
+        files.append(discord.File(_io.BytesIO(data), filename=f["filename"]))
+    if files:
+        kw["files"] = files
+    return kw
+
+
+# ---------- کۆپیکردنی نامە (بۆ نموونە ئەوەی /song-texts ناردوویەتی) ----------
+
+async def cc_download(url, limit):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                raise ValueError("نەتوانرا فایلێکی نامەکە دابەزێنرێت")
+            data = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ValueError("فایلەکان گەورەترن لە سنووری سێرڤەر")
+            return bytes(data)
+
+
+async def cc_find_message(interaction, token):
+    """لینکی نامە، channelID-messageID، یان تەنها ئایدی نامە (لە هەمان کەناڵ)"""
+    m = re.search(r"channels/(\d+)/(\d+)/(\d+)", token)
+    if m:
+        if int(m.group(1)) != interaction.guild.id:
+            raise ValueError("نامەکە دەبێت لە هەمین سێرڤەر بێت")
+        channel_id, message_id = int(m.group(2)), int(m.group(3))
+    else:
+        m = re.fullmatch(r"(?:(\d{15,22})-)?(\d{15,22})", token)
+        if not m:
+            raise ValueError("لینک یان ئایدی نامەکە هەڵەیە")
+        channel_id = int(m.group(1) or interaction.channel_id)
+        message_id = int(m.group(2))
+    channel = interaction.guild.get_channel_or_thread(channel_id)
+    if channel is None:
+        raise ValueError("کەناڵەکە نەدۆزرایەوە")
+    perms = channel.permissions_for(interaction.user)
+    if not (perms.view_channel and perms.read_message_history):
+        raise ValueError("تۆ دەسەڵاتی بینینی ئەو کەناڵەت نییە")
+    try:
+        return await channel.fetch_message(message_id)
+    except discord.NotFound:
+        raise ValueError("نامەکە نەدۆزرایەوە (لینکی نامەکە کۆپی بکە)")
+    except discord.Forbidden:
+        raise ValueError("بۆتەکە دەسەڵاتی خوێندنەوەی ئەو کەناڵەی نییە")
+
+
+async def cc_copy_message(msg, limit):
+    """(part, pending) ؛ pending = [(filename, bytes)] کە هێشتا نەخراونەتە سەر دیسک"""
+    pending, used, total = [], set(), 0
+
+    def add(filename, data):
+        nonlocal total
+        total += len(data)
+        if total > limit:
+            raise ValueError("فایلەکان گەورەترن لە سنووری سێرڤەر")
+        stem, ext = os.path.splitext(filename)
+        name, i = filename, 1
+        while name in used:
+            name = f"{stem}_{i}{ext}"
+            i += 1
+        used.add(name)
+        pending.append((name, data))
+        return name
+
+    for att in msg.attachments:
+        add(att.filename, await att.read())
+
+    embeds = []
+    for em in msg.embeds:
+        if em.type != "rich":          # پێشبینینی لینک خۆی دووبارە دروست دەبێتەوە
+            continue
+        d = em.to_dict()
+        clean = {k: d[k] for k in ("title", "description", "url", "color", "timestamp") if k in d}
+        if d.get("fields"):
+            clean["fields"] = d["fields"]
+        for key, url_key in (("image", "url"), ("thumbnail", "url"), ("footer", "icon_url"), ("author", "icon_url")):
+            if key not in d:
+                continue
+            allowed = ("url",) if key in ("image", "thumbnail") else (
+                ("text", "icon_url") if key == "footer" else ("name", "url", "icon_url"))
+            sub = {k: v for k, v in d[key].items() if k in allowed}
+            url = sub.get(url_key) or ""
+            host = url.split("/")[2] if url.startswith("https://") else ""
+            if host in CC_DISCORD_HOSTS:      # لینکی Discord دوای ماوەیەک بەسەردەچێت، بۆیە فایلەکە هەڵدەگرین
+                data = await cc_download(url, limit)
+                base = url.split("?")[0].rsplit("/", 1)[-1]
+                ext = os.path.splitext(base)[1].lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                    ext = ".png"
+                sub[url_key] = "attachment://" + add(f"{key}{ext}", data)
+            clean[key] = sub
+        embeds.append(clean)
+
+    if not (msg.content or embeds or pending):
+        raise ValueError("نامەکە هیچ ناوەڕۆکێکی تێدا نییە")
+    return {"content": msg.content[:2000], "embeds": embeds, "files": []}, pending
+
+
+async def cc_import(interaction, text):
+    tokens = [t for t in re.split(r"[\s,]+", text.strip()) if t]
+    if not tokens or len(tokens) > 5:
+        raise ValueError("لە ١ تا ٥ لینک / ئایدی بنووسە")
+    limit = interaction.guild.filesize_limit
+    copied = []
+    for token in tokens:
+        copied.append(await cc_copy_message(await cc_find_message(interaction, token), limit))
+    parts, saved = [], []
+    try:
+        for part, pending in copied:
+            for filename, data in pending:
+                ext = re.sub(r"[^a-z0-9]", "", os.path.splitext(filename)[1].lower())[:5] or "bin"
+                rel = cc_save_file(interaction.guild.id, data, ext)
+                saved.append(rel)
+                part["files"].append({"path": rel, "filename": filename})
+            parts.append(part)
+    except Exception:
+        cc_delete_files(saved)
+        raise
+    return parts
+
+
+# ---------- پانێلی سەرەکی ----------
+
 def cc2_embed(guild, name=None):
     cmds = cfg(guild.id)["custom_cmds"]
     if name is None:
         e = discord.Embed(title="🧩 /add-commands", color=discord.Color.blurple(),
-                          description="➕ بۆ زیادکردنی کۆماندی نوێ.\nلە لیستەکە هەڵبژێرە بۆ دەستکاری/سڕینەوە.\n\n"
+                          description="➕ **کۆماندی نوێ**: وەڵام / ڕۆڵ\n🖼 **کۆماندی بە بۆکس**: ئیمبد و وێنە\n"
+                                      "لە لیستەکە هەڵبژێرە بۆ دەستکاری/سڕینەوە.\n\n"
                                       + ("\n".join(f"• `{c['name']}` — {CC_ACTIONS.get(c['action'])}" for c in cmds)[:3500] or "هیچ کۆماندێک نییە"))
         return e
     c = cc2_get(guild.id, name)
     e = discord.Embed(title=f"🧩 {c['name']}", color=discord.Color.blurple())
     e.add_field(name="کار", value=CC_ACTIONS.get(c["action"], "-"))
-    e.add_field(name="ڕۆڵ", value=f"<@&{c['role_id']}>" if c.get("role_id") else "❌ دیارینەکراوە")
-    e.add_field(name="گۆڕینی ناو", value="✅" if c.get("set_nick") else "❌")
+    if c["action"] != "box":
+        e.add_field(name="ڕۆڵ", value=f"<@&{c['role_id']}>" if c.get("role_id") else "❌ دیارینەکراوە")
+        e.add_field(name="گۆڕینی ناو", value="✅" if c.get("set_nick") else "❌")
+    e.add_field(name="ڕیپلەی نووسەر", value="✅ بەڵێ" if c.get("reply_to") else "❌ نەخێر")
     who = " ".join(f"<@&{r}>" for r in c["allowed"]) or "🌍 هەموو کەس"
     e.add_field(name="کێ بەکاری دەهێنێت", value=who[:1000], inline=False)
-    e.add_field(name="وەڵام", value=(c.get("reply") or "-")[:1000], inline=False)
-    e.set_footer(text="{user} {target} {nick} {role}   |   نموونە:  " + c["name"] + " @کەس" + (" ناوی نوێ" if c.get("set_nick") else ""))
+    if c["action"] != "box":
+        e.add_field(name="وەڵام", value=(c.get("reply") or "-")[:1000], inline=False)
+        e.set_footer(text="{user} {target} {nick} {role}   |   نموونە:  " + c["name"]
+                          + (" @کەس" if c["action"] != "text" or "{target}" in (c.get("reply") or "") else "")
+                          + (" ناوی نوێ" if c.get("set_nick") else ""))
+    else:
+        e.set_footer(text="بنووسە:  " + c["name"])
     return e
+
+
+class CcAccessBase(SecBaseView):
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.author_id or not can_manage_cc(interaction.user):
+            await deny_interaction(interaction)
+            return False
+        return True
 
 
 class CmdModal(discord.ui.Modal):
@@ -7548,54 +7934,135 @@ class CmdModal(discord.ui.Modal):
             self.add_item(i)
 
     async def on_submit(self, interaction):
-        if not is_dev(interaction.user):
+        if not can_manage_cc(interaction.user):
             await deny_interaction(interaction); return
         c = cfg(self.guild.id)
-        name = self.name.value.strip().lower()
+        name = cc_clean_name(self.name.value)
         act = self.action.value.strip().lower()
-        if act not in CC_ACTIONS:
+        if act not in ("give", "remove", "text"):
             await interaction.response.send_message("❌ کار دەبێت یەکێک بێت لە: give / remove / text", ephemeral=True); return
-        low_words = set(COMMAND_WORDS) | set(LOVE_WORDS) | set(_LOVE_ACTION_WORDS) | set(mod_word_map(self.guild.id))
-        if name in low_words:
-            await interaction.response.send_message("❌ ئەم ناوە بۆ کۆمانێکی تری بۆتەکەیە.", ephemeral=True); return
-        dup = cc2_get(self.guild.id, name)
-        if dup and dup is not self.old:
-            await interaction.response.send_message("❌ ئەم ناوە پێشتر هەیە.", ephemeral=True); return
-        if len(c["custom_cmds"]) >= 100 and not self.old:
-            await interaction.response.send_message("❌ زیاتر لە 100 کۆماند نابێت.", ephemeral=True); return
-        rec = self.old or {"role_id": None, "allowed": []}
-        rec.update(name=name, action=act, reply=self.reply.value.strip(),
+        err = cc_name_error(self.guild.id, name, self.old)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True); return
+        if self.old and not any(x is self.old for x in c["custom_cmds"]):
+            await interaction.response.send_message("❌ ئەم کۆماندە سڕاوەتەوە.", ephemeral=True); return
+        new = dict(self.old or {"role_id": None, "allowed": [], "reply_to": False})
+        new.update(name=name, action=act, reply=self.reply.value.strip(),
                    set_nick=self.nick.value.strip().lower() in ("yes", "y", "به", "بەڵێ"))
-        if not self.old:
-            c["custom_cmds"].append(rec)
+        if not cc_can_touch(interaction.user, new):
+            await interaction.response.send_message("❌ ڕۆڵی ئەم کۆماندە لە ڕۆڵی تۆ بەرزترە.", ephemeral=True); return
+        if self.old:
+            self.old.update(new)
+        else:
+            c["custom_cmds"].append(new)
         save_config()
         await interaction.response.send_message(embed=cc2_embed(self.guild, name),
                                                 view=CmdEditView(self.guild, self.author_id, name), ephemeral=True)
 
 
 class CmdPickSelect(discord.ui.Select):
-    def __init__(self, guild):
-        cmds = cfg(guild.id)["custom_cmds"][:25]
-        super().__init__(placeholder="✏️ کۆماندێک هەڵبژێرە بۆ دەستکاری / سڕینەوە...", row=0,
+    def __init__(self, cmds, row):
+        first = row * 25 + 1
+        super().__init__(placeholder=f"✏️ دەستکاری / سڕینەوە ({first} - {first + len(cmds) - 1})...", row=row,
                          options=[discord.SelectOption(label=c["name"][:100], value=c["name"][:100],
                                                        description=CC_ACTIONS.get(c["action"])) for c in cmds])
 
     async def callback(self, interaction):
         n = self.values[0]
+        rec = cc2_get(self.view.guild.id, n)
+        if rec is None:
+            await interaction.response.send_message("❌ ئەم کۆماندە سڕاوەتەوە.", ephemeral=True); return
+        if not cc_can_touch(interaction.user, rec):
+            await interaction.response.send_message("❌ ڕۆڵی ئەم کۆماندە لە ڕۆڵی تۆ بەرزترە.", ephemeral=True); return
         await interaction.response.send_message(embed=cc2_embed(self.view.guild, n),
                                                 view=CmdEditView(self.view.guild, self.view.author_id, n), ephemeral=True)
 
 
-class CmdListView(SecBaseView):
+class CmdListView(CcAccessBase):
     def __init__(self, guild, author_id):
         super().__init__(guild, author_id)
-        if cfg(guild.id)["custom_cmds"]:
-            self.add_item(CmdPickSelect(guild))
+        cmds = cfg(guild.id)["custom_cmds"]
+        for row in range(4):                       # تا ١٠٠ کۆماند
+            chunk = cmds[row * 25:(row + 1) * 25]
+            if chunk:
+                self.add_item(CmdPickSelect(chunk, row))
 
-    @discord.ui.button(label="کۆماندی نوێ", emoji="➕", style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label="کۆماندی نوێ", emoji="➕", style=discord.ButtonStyle.success, row=4)
     async def add_btn(self, interaction, button):
         await interaction.response.send_modal(CmdModal(self.guild, self.author_id))
 
+    @discord.ui.button(label="کۆماندی بە بۆکس", emoji="🖼", style=discord.ButtonStyle.primary, row=4)
+    async def box_btn(self, interaction, button):
+        await interaction.response.send_modal(CcBoxNameModal(self.guild, self.author_id))
+
+    @discord.ui.button(label="دەسەڵات", emoji="👥", style=discord.ButtonStyle.secondary, row=4)
+    async def access_btn(self, interaction, button):
+        if not is_dev(interaction.user):
+            await interaction.response.send_message(
+                "❌ تەنها خاوەنی سێرڤەر و Developer دەتوانن دەسەڵات دیاری بکەن.", ephemeral=True); return
+        await interaction.response.send_message(embed=cc_access_embed(self.guild),
+                                                view=CcManagersView(self.guild, self.author_id), ephemeral=True)
+
+
+# ---------- دەسەڵاتی /add-commands ----------
+
+def cc_access_embed(guild):
+    m = cc_managers(guild.id)
+    roles = " ".join(f"<@&{r}>" for r in m["roles"]) or "—"
+    users = " ".join(f"<@{u}>" for u in m["users"]) or "—"
+    return discord.Embed(
+        title="👥 کێ دەتوانێت /add-commands بەکاربهێنێت", color=discord.Color.blurple(),
+        description=(f"**ڕۆڵەکان:** {roles}\n**کەسەکان:** {users}\n\n"
+                     "ئەوەی هەڵیدەبژێریت: ئەگەر لە لیستدا نەبێت زیاد دەبێت، ئەگەر هەبێت لادەچێت.\n"
+                     "Owner و Developer هەمیشە دەتوانن.")[:4000])
+
+
+async def cc_toggle_managers(interaction, view, kind, ids):
+    if not is_dev(interaction.user):
+        await deny_interaction(interaction); return
+    current = cc_managers(view.guild.id)[kind]
+    for i in ids:
+        if i in current:
+            current.remove(i)
+        else:
+            current.append(i)
+    save_config()
+    await interaction.response.edit_message(embed=cc_access_embed(view.guild),
+                                            view=CcManagersView(view.guild, view.author_id))
+
+
+class CcManagerRoles(discord.ui.RoleSelect):
+    def __init__(self):
+        super().__init__(placeholder="🎭 ڕۆڵ زیاد بکە / لاببە...", min_values=1, max_values=25, row=0)
+
+    async def callback(self, interaction):
+        ids = [r.id for r in self.values if not r.is_default()]
+        await cc_toggle_managers(interaction, self.view, "roles", ids)
+
+
+class CcManagerUsers(discord.ui.UserSelect):
+    def __init__(self):
+        super().__init__(placeholder="👤 کەس زیاد بکە / لاببە...", min_values=1, max_values=25, row=1)
+
+    async def callback(self, interaction):
+        await cc_toggle_managers(interaction, self.view, "users", [u.id for u in self.values if not u.bot])
+
+
+class CcManagersView(SecBaseView):                 # SecBaseView = تەنها Owner / Developer
+    def __init__(self, guild, author_id):
+        super().__init__(guild, author_id)
+        self.add_item(CcManagerRoles())
+        self.add_item(CcManagerUsers())
+
+    @discord.ui.button(label="سڕینەوەی هەموو", emoji="🗑", style=discord.ButtonStyle.danger, row=2)
+    async def clear_btn(self, interaction, button):
+        m = cc_managers(self.guild.id)
+        m["roles"].clear(); m["users"].clear(); save_config()
+        await interaction.response.edit_message(embed=cc_access_embed(self.guild),
+                                                view=CcManagersView(self.guild, self.author_id))
+
+
+# ---------- دەستکاری کۆماند ----------
 
 class CmdRoleSelect(discord.ui.RoleSelect):
     def __init__(self, name):
@@ -7603,7 +8070,12 @@ class CmdRoleSelect(discord.ui.RoleSelect):
         self.cname = name
 
     async def callback(self, interaction):
-        cc2_get(self.view.guild.id, self.cname)["role_id"] = self.values[0].id
+        role = self.values[0]
+        me = interaction.user
+        if not is_dev(me) and not me.guild_permissions.administrator and role.position >= me.top_role.position:
+            await interaction.response.send_message("❌ ناتوانیت ڕۆڵێک دیاری بکەیت کە لە ڕۆڵی خۆت بەرزترە.",
+                                                    ephemeral=True); return
+        cc2_get(self.view.guild.id, self.cname)["role_id"] = role.id
         save_config()
         await interaction.response.edit_message(embed=cc2_embed(self.view.guild, self.cname),
                                                 view=CmdEditView(self.view.guild, self.view.author_id, self.cname))
@@ -7621,12 +8093,27 @@ class CmdAllowedSelect(discord.ui.RoleSelect):
                                                 view=CmdEditView(self.view.guild, self.view.author_id, self.cname))
 
 
-class CmdEditView(SecBaseView):
+class CmdEditView(CcAccessBase):
     def __init__(self, guild, author_id, name):
         super().__init__(guild, author_id)
         self.cname = name
-        self.add_item(CmdRoleSelect(name))
+        rec = cc2_get(guild.id, name)
+        if rec and rec["action"] != "box":
+            self.add_item(CmdRoleSelect(name))
         self.add_item(CmdAllowedSelect(name))
+        self.reply_btn.label = "ڕیپلەی: بەڵێ" if rec and rec.get("reply_to") else "ڕیپلەی: نەخێر"
+
+    async def interaction_check(self, interaction):
+        if not await super().interaction_check(interaction):
+            return False
+        rec = cc2_get(self.guild.id, self.cname)
+        if rec is None:
+            await interaction.response.send_message("❌ ئەم کۆماندە سڕاوەتەوە.", ephemeral=True)
+            return False
+        if not cc_can_touch(interaction.user, rec):
+            await interaction.response.send_message("❌ ڕۆڵی ئەم کۆماندە لە ڕۆڵی تۆ بەرزترە.", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="هەموو کەس", emoji="🌍", style=discord.ButtonStyle.secondary, row=2)
     async def everyone(self, interaction, button):
@@ -7634,30 +8121,342 @@ class CmdEditView(SecBaseView):
         await interaction.response.edit_message(embed=cc2_embed(self.guild, self.cname),
                                                 view=CmdEditView(self.guild, self.author_id, self.cname))
 
+    @discord.ui.button(label="ڕیپلەی", emoji="↩️", style=discord.ButtonStyle.secondary, row=2)
+    async def reply_btn(self, interaction, button):
+        rec = cc2_get(self.guild.id, self.cname)
+        rec["reply_to"] = not rec.get("reply_to"); save_config()
+        await interaction.response.edit_message(embed=cc2_embed(self.guild, self.cname),
+                                                view=CmdEditView(self.guild, self.author_id, self.cname))
+
     @discord.ui.button(label="دەستکاری", emoji="✏️", style=discord.ButtonStyle.primary, row=2)
     async def edit_btn(self, interaction, button):
-        await interaction.response.send_modal(CmdModal(self.guild, self.author_id, cc2_get(self.guild.id, self.cname)))
+        rec = cc2_get(self.guild.id, self.cname)
+        if rec["action"] != "box":
+            await interaction.response.send_modal(CmdModal(self.guild, self.author_id, rec))
+            return
+        view = CcBoxView(interaction, rec["name"], rec)
+        await interaction.response.send_message(**view.panel(), view=view, ephemeral=True)
 
     @discord.ui.button(label="سڕینەوە", emoji="🗑", style=discord.ButtonStyle.danger, row=2)
     async def del_btn(self, interaction, button):
         cmds = cfg(self.guild.id)["custom_cmds"]
-        cmds[:] = [c for c in cmds if c["name"].lower() != self.cname.lower()]; save_config()
+        rec = cc2_get(self.guild.id, self.cname)
+        cmds[:] = [c for c in cmds if c is not rec]; save_config()
+        cc_delete_files(cc_record_files(rec))
         await interaction.response.edit_message(content="🗑 سڕایەوە.", embed=None, view=None)
 
 
-@bot.tree.command(name="add-commands", description="دروستکردنی کۆماندی تایبەت (وەڵام، پێدانی ڕۆڵ، گۆڕینی ناو ...)")
+# ---------- دروستکەری بۆکس ----------
+
+class CcBoxNameModal(discord.ui.Modal, title="کۆماندی بە بۆکس"):
+    def __init__(self, guild, author_id):
+        super().__init__()
+        self.guild, self.author_id = guild, author_id
+        self.name = discord.ui.TextInput(label="وشەی کۆماندەکە (بۆ نموونە: kurda)", max_length=30)
+        self.add_item(self.name)
+
+    async def on_submit(self, interaction):
+        if not can_manage_cc(interaction.user):
+            await deny_interaction(interaction); return
+        name = cc_clean_name(self.name.value)
+        err = cc_name_error(self.guild.id, name)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True); return
+        view = CcBoxView(interaction, name, None)
+        await interaction.response.send_message(**view.panel(), view=view, ephemeral=True)
+
+
+class CcBoxTextModal(discord.ui.Modal, title="نووسینی بۆکسەکە"):
+    def __init__(self, view):
+        super().__init__()
+        self.bv = view
+        b = view.box
+        color = b.get("color")
+        self.f_title = discord.ui.TextInput(label="سەردێڕ", required=False, max_length=256,
+                                            default=b.get("title") or None)
+        self.f_desc = discord.ui.TextInput(label="تێکستی ناو بۆکس ({user} = نووسەر)", required=False, max_length=4000,
+                                           style=discord.TextStyle.paragraph, default=b.get("desc") or None)
+        self.f_footer = discord.ui.TextInput(label="نووسینی خوارەوە", required=False, max_length=200,
+                                             default=b.get("footer") or None)
+        self.f_content = discord.ui.TextInput(label="نووسین لە دەرەوەی بۆکس", required=False, max_length=1000,
+                                              style=discord.TextStyle.paragraph, default=b.get("content") or None)
+        self.f_color = discord.ui.TextInput(label="ڕەنگی لێوار (بەتاڵ = سپی) وەک #FF0000", required=False,
+                                            max_length=7, default=None if color is None else f"#{color:06X}")
+        for i in (self.f_title, self.f_desc, self.f_footer, self.f_content, self.f_color):
+            self.add_item(i)
+
+    async def on_submit(self, interaction):
+        raw = self.f_color.value.strip()
+        color = cc_parse_color(raw)
+        if raw and color is None:
+            await interaction.response.send_message("❌ کۆدی ڕەنگ هەڵەیە، وەک `#FF0000`", ephemeral=True); return
+        self.bv.box.update(title=self.f_title.value.strip(), desc=self.f_desc.value.strip(),
+                           footer=self.f_footer.value.strip(), content=self.f_content.value.strip(), color=color)
+        self.bv.use_builder()
+        await interaction.response.defer()
+        await self.bv.refresh()
+
+
+class CcBoxImportModal(discord.ui.Modal, title="کۆپیکردنی نامە"):
+    def __init__(self, view):
+        super().__init__()
+        self.bv = view
+        self.links = discord.ui.TextInput(label="لینک یان ئایدی نامە (تا ٥)", style=discord.TextStyle.paragraph,
+                                          max_length=600, placeholder="https://discord.com/channels/...")
+        self.add_item(self.links)
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            parts = await cc_import(interaction, self.links.value)
+        except ValueError as ex:
+            await interaction.followup.send(f"❌ {ex}", ephemeral=True); return
+        except Exception as ex:
+            print(f"cc import error: {ex}", flush=True)
+            await interaction.followup.send("❌ نەتوانرا نامەکە کۆپی بکرێت.", ephemeral=True); return
+        self.bv.drop_imported()
+        self.bv.parts = parts
+        await self.bv.refresh()
+        await interaction.followup.send("✅ نامەکە وەرگیرا، 💾 پاشەکەوت دابگرە.", ephemeral=True)
+
+
+class CcBoxView(CcAccessBase):
+    """box = دروستکراوی خۆت ، parts = کۆپی نامە (یەکێکیان پاشەکەوت دەکرێت)"""
+
+    def __init__(self, root, name, rec):
+        super().__init__(root.guild, root.user.id)
+        self.timeout = 14 * 60
+        self.root = root                       # بۆ نوێکردنەوەی پانێلەکە
+        self.cname = name
+        self.rec = rec
+        self.box = dict((rec or {}).get("box") or {})
+        self.parts = (rec or {}).get("parts")
+        self.new_parts_files = set()           # فایلی کۆپیکراو کە هێشتا پاشەکەوت نەکراوە
+        self.reply_to = bool((rec or {}).get("reply_to"))
+        self.reply_btn.label = "ڕیپلەی: بەڵێ" if self.reply_to else "ڕیپلەی: نەخێر"
+
+    # --- یارمەتیدەر ---
+    def load(self, item):
+        return item.get("data") or cc_read_file(item.get("path", ""))
+
+    def drop_imported(self):
+        cc_delete_files(self.new_parts_files)
+        self.new_parts_files = set()
+
+    def use_builder(self):
+        self.drop_imported()
+        self.parts = None
+
+    async def refresh(self):
+        if self.parts:
+            self.new_parts_files = cc_record_files({"parts": self.parts}) - cc_record_files(self.rec or {})
+        try:
+            await self.root.edit_original_response(**self.panel(), view=self)
+        except Exception as ex:
+            print(f"cc panel error: {ex}", flush=True)
+
+    def panel(self):
+        info = discord.Embed(title=f"🖼 کۆماندی بە بۆکس: {self.cname}"[:256], color=discord.Color.blurple())
+        if self.parts:
+            files = sum(len(p.get("files", [])) for p in self.parts)
+            info.description = (f"📥 کۆپیکراو: **{len(self.parts)}** نامە ⋅ **{files}** فایل\n"
+                                "👁 Preview دابگرە بۆ بینینی")
+        else:
+            b = self.box
+            mark = lambda k: "✅" if b.get(k) else "⬜"
+            info.description = (
+                f"✏️ سەردێڕ {mark('title')} ⋅ تێکست {mark('desc')} ⋅ خوارەوە {mark('footer')} ⋅ دەرەوە {mark('content')}\n"
+                f"🖼 وێنەی گەورە {mark('image')} ⋅ 🔳 وێنەی بچووک {mark('thumb')}\n"
+                f"🎨 لێوار: {'سپی' if b.get('color') is None else '#%06X' % b['color']}\n\n"
+                "یان 📥 دابگرە بۆ کۆپیکردنی نامەیەک (وەک ئەوەی `/song-texts`)")
+        info.description += f"\n↩️ ڕیپلەی نووسەر: **{'بەڵێ' if self.reply_to else 'نەخێر'}**"
+        return {"embed": info}
+
+    @discord.ui.button(label="نووسین", emoji="✏️", style=discord.ButtonStyle.primary, row=0)
+    async def text_btn(self, interaction, button):
+        await interaction.response.send_modal(CcBoxTextModal(self))
+
+    async def _upload(self, interaction, key):
+        await interaction.response.send_message(
+            "📤 وێنەکە لەم کەناڵە بنێرە (١٢٠ چرکە)", ephemeral=True)
+
+        def check(m):
+            return m.author.id == self.author_id and m.channel.id == interaction.channel_id and m.attachments
+
+        async def tell(text):
+            try:
+                await interaction.edit_original_response(content=text)
+            except Exception:
+                pass
+
+        try:
+            m = await bot.wait_for("message", check=check, timeout=120)
+        except asyncio.TimeoutError:
+            await tell("⏱ کات بەسەرچوو، دووبارە هەوڵ بدەوە"); return
+        att = m.attachments[0]
+        ct = (att.content_type or "").split(";")[0].lower()
+        if ct not in CC_IMG_EXT:
+            await tell("❌ تەنها وێنە (PNG / JPG / WEBP / GIF)"); return
+        if att.size > CC_IMG_MAX:
+            await tell("❌ وێنەکە گەورەترە لە 8 MB"); return
+        try:
+            data = await att.read()
+        except Exception:
+            await tell("❌ نەتوانرا وێنەکە وەربگیرێت"); return
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        self.use_builder()
+        self.box[key] = {"data": data, "ext": CC_IMG_EXT[ct]}
+        await self.refresh()
+        await tell("✅ وێنە وەرگیرا")
+
+    @discord.ui.button(label="وێنەی گەورە", emoji="🖼", style=discord.ButtonStyle.secondary, row=0)
+    async def image_btn(self, interaction, button):
+        await self._upload(interaction, "image")
+
+    @discord.ui.button(label="وێنەی بچووک", emoji="🔳", style=discord.ButtonStyle.secondary, row=0)
+    async def thumb_btn(self, interaction, button):
+        await self._upload(interaction, "thumb")
+
+    @discord.ui.button(label="لابردنی وێنەکان", emoji="🧹", style=discord.ButtonStyle.secondary, row=0)
+    async def noimg_btn(self, interaction, button):
+        self.box.pop("image", None)
+        self.box.pop("thumb", None)
+        await interaction.response.edit_message(**self.panel(), view=self)
+
+    @discord.ui.button(label="لە نامەیەک", emoji="📥", style=discord.ButtonStyle.secondary, row=1)
+    async def import_btn(self, interaction, button):
+        await interaction.response.send_modal(CcBoxImportModal(self))
+
+    @discord.ui.button(label="ڕیپلەی", emoji="↩️", style=discord.ButtonStyle.secondary, row=1)
+    async def reply_btn(self, interaction, button):
+        self.reply_to = not self.reply_to
+        button.label = "ڕیپلەی: بەڵێ" if self.reply_to else "ڕیپلەی: نەخێر"
+        await interaction.response.edit_message(**self.panel(), view=self)
+
+    @discord.ui.button(label="Preview", emoji="👁", style=discord.ButtonStyle.secondary, row=2)
+    async def preview_btn(self, interaction, button):
+        if not self.parts and cc_box_is_empty(self.box):
+            await interaction.response.send_message("سەرەتا شتێک زیاد بکە 🌷", ephemeral=True); return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            if self.parts:
+                msgs = [cc_part_message(p) for p in self.parts]
+            else:
+                msgs = [cc_box_message(self.box, interaction.user.mention, self.load)]
+            for kw in msgs:
+                await interaction.followup.send(ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), **kw)
+        except Exception as ex:
+            print(f"cc preview error: {ex}", flush=True)
+            await interaction.followup.send("❌ نەتوانرا پیشان بدرێت (فایلەکە زۆر گەورەیە یان ونبووە).", ephemeral=True)
+
+    @discord.ui.button(label="پاشەکەوت", emoji="💾", style=discord.ButtonStyle.success, row=2)
+    async def save_btn(self, interaction, button):
+        if not self.parts and cc_box_is_empty(self.box):
+            await interaction.response.send_message("سەرەتا شتێک زیاد بکە 🌷", ephemeral=True); return
+        old = cc2_get(self.guild.id, self.cname)
+        if old is not self.rec:
+            await interaction.response.send_message("❌ ئەم ناوە گۆڕاوە، /add-commands دووبارە بکەرەوە.", ephemeral=True)
+            return
+        if old is None:
+            err = cc_name_error(self.guild.id, self.cname)
+            if err:
+                await interaction.response.send_message(err, ephemeral=True); return
+        rec = dict(old or {"name": self.cname, "allowed": [], "role_id": None, "reply": "", "set_nick": False})
+        rec.update(action="box", reply_to=self.reply_to)
+        rec.pop("box", None)
+        rec.pop("parts", None)
+        try:
+            if self.parts:
+                rec["parts"] = self.parts
+            else:
+                box = dict(self.box)
+                for key in ("image", "thumb"):
+                    item = box.get(key)
+                    if item and "data" in item:
+                        box[key] = {"path": cc_save_file(self.guild.id, item["data"], item["ext"]), "ext": item["ext"]}
+                rec["box"] = box
+        except OSError as ex:
+            print(f"cc save error: {ex}", flush=True)
+            await interaction.response.send_message("❌ نەتوانرا فایلەکە هەڵبگیرێت.", ephemeral=True); return
+        unused = (cc_record_files(old or {}) | self.new_parts_files) - cc_record_files(rec)
+        if old is None:
+            cfg(self.guild.id)["custom_cmds"].append(rec)
+        else:
+            old.clear()
+            old.update(rec)
+        save_config()
+        cc_delete_files(unused)
+        self.new_parts_files = set()
+        self.stop()
+        await interaction.response.edit_message(embed=cc2_embed(self.guild, self.cname),
+                                                view=CmdEditView(self.guild, self.author_id, self.cname))
+
+    @discord.ui.button(label="هەڵوەشاندنەوە", emoji="✖️", style=discord.ButtonStyle.danger, row=2)
+    async def cancel_btn(self, interaction, button):
+        self.drop_imported()
+        self.stop()
+        await interaction.response.edit_message(content="✖️ هەڵوەشایەوە", embed=None, view=None)
+
+    async def on_timeout(self):
+        self.drop_imported()
+
+
+@bot.tree.command(name="add-commands", description="دروستکردنی کۆماندی تایبەت (وەڵام، بۆکس، پێدانی ڕۆڵ ...)")
 @app_commands.guild_only()
 async def add_commands_cmd(interaction: discord.Interaction):
-    if not is_dev(interaction.user):
+    if not can_manage_cc(interaction.user):
         await deny_interaction(interaction); return
     await interaction.response.send_message(embed=cc2_embed(interaction.guild),
                                             view=CmdListView(interaction.guild, interaction.user.id), ephemeral=True)
 
 
+# ---------- کارکردنی کۆماندەکان ----------
+
 def _cc2_fmt(text, **kw):
     for k, v in kw.items():
         text = text.replace("{" + k + "}", str(v))
     return text
+
+
+def cc_match(cmds, content, is_reply):
+    """(کۆماند, وشەکانی دوای ناوەکە) یان (None, [])
+    وشەی زیادە قبوڵ ناکرێت، تەنها تاگ/ئایدی بۆ ئەو کۆماندانەی پێویستیان بە کەسێکە"""
+    def norm(t):
+        return t.lower().replace("<@!", "<@")
+
+    words = content.split()
+    low = [norm(w) for w in words]
+    for c in sorted(cmds, key=lambda x: -len(x["name"])):
+        name = [norm(w) for w in c["name"].split()]
+        if not name or low[:len(name)] != name:
+            continue
+        rest = words[len(name):]
+        if not rest:
+            return c, rest
+        action = c["action"]
+        wants_target = action in ("give", "remove") or (action == "text" and "{target}" in (c.get("reply") or ""))
+        if not wants_target:
+            continue
+        nick_ok = action == "give" and c.get("set_nick")
+        if _CC_ID_RE.fullmatch(rest[0]):
+            if len(rest) == 1 or nick_ok:
+                return c, rest
+        elif nick_ok and is_reply:
+            return c, rest
+    return None, []
+
+
+async def cc_send(message, rec, **kw):
+    reply = bool(rec.get("reply_to"))
+    kw.setdefault("allowed_mentions", discord.AllowedMentions(
+        users=True, roles=False, everyone=False, replied_user=reply))
+    if reply:
+        kw["reference"] = message.to_reference(fail_if_not_exists=False)
+        kw["mention_author"] = True
+    await message.channel.send(**kw)
 
 
 async def custom_cmd_on_message(message):
@@ -7666,25 +8465,50 @@ async def custom_cmd_on_message(message):
     cmds = cfg(message.guild.id)["custom_cmds"]
     if not cmds:
         return
-    raw = message.content.strip()
-    low = raw.lower()
-    hit = None
-    for c in sorted(cmds, key=lambda x: -len(x["name"])):
-        t = c["name"].lower()
-        if low == t or low.startswith(t + " "):
-            hit = c; break
+    is_reply = bool(message.reference and message.reference.message_id)
+    hit, rest = cc_match(cmds, message.content, is_reply)
     if not hit:
         return
     me = message.author
+    mute_role = get_mute_role(message.guild)
+    if mute_role and mute_role in me.roles and not me.guild_permissions.administrator:
+        return
     if hit["allowed"] and not is_dev(me) and not any(r.id in hit["allowed"] for r in me.roles):
         await deny_message(message); return
 
-    rest = raw[len(hit["name"]):].strip()
+    if hit["action"] == "box":
+        # {user} تەنها خودی نووسەر تاگ دەکات؛ نامەی کۆپیکراو هیچ کەسێک تاگ ناکات
+        mentions = discord.AllowedMentions(
+            users=[me] if hit.get("box") else False, roles=False, everyone=False,
+            replied_user=bool(hit.get("reply_to")))
+        try:
+            if hit.get("box"):
+                msgs = [cc_box_message(hit["box"], me.mention, lambda i: cc_read_file(i["path"]))]
+            else:
+                msgs = [cc_part_message(p) for p in hit.get("parts") or []]
+            for i, kw in enumerate(msgs):
+                rec = hit if i == 0 else {}
+                await cc_send(message, rec, allowed_mentions=mentions, **kw)
+        except FileNotFoundError:
+            await message.channel.send("❌ فایلی ئەم کۆماندە ونبووە، لە /add-commands دووبارە دایبنێ.", delete_after=8)
+        except discord.Forbidden:
+            try:
+                await message.channel.send("❌ بۆتەکە مۆڵەتی Embed Links / Attach Files ی نییە.", delete_after=8)
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"custom box cmd error: {e}", flush=True)
+        return
+
     target = None
-    for u in message.mentions:
-        if not u.bot:
-            target = u; break
-    if target is None and message.reference and message.reference.message_id:
+    if rest and _CC_ID_RE.fullmatch(rest[0]):
+        uid = int(re.sub(r"\D", "", rest[0]))
+        target = message.guild.get_member(uid) or discord.utils.get(message.mentions, id=uid)
+        rest = rest[1:]
+        if target is None or target.bot:
+            await message.channel.send(f"{me.mention} ئەو کەسە نەدۆزرایەوە.", delete_after=6)
+            return
+    elif is_reply:
         try:
             ref = message.reference.resolved
             if ref is None or isinstance(ref, discord.DeletedReferencedMessage):
@@ -7697,7 +8521,7 @@ async def custom_cmd_on_message(message):
     if needs_target and target is None:
         await message.channel.send(f"{me.mention} کەسێک تاگ بکە یان ڕیپلەی بکە: `{hit['name']} @user`", delete_after=6)
         return
-    nick = re.sub(r"<@!?\d+>", "", rest).strip()
+    nick = " ".join(rest)
     role = message.guild.get_role(hit["role_id"]) if hit.get("role_id") else None
     try:
         if hit["action"] in ("give", "remove"):
@@ -7724,7 +8548,7 @@ async def custom_cmd_on_message(message):
                         user=me.mention, target=target.mention if target else "", nick=nick,
                         role=role.name if role else "")
         if text:
-            await message.channel.send(text, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            await cc_send(message, hit, content=text[:2000])
     except discord.Forbidden:
         await message.channel.send("❌ بۆتەکە مۆڵەتی Manage Roles / Nicknames ی نییە.", delete_after=8)
     except Exception as e:
