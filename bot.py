@@ -1274,6 +1274,7 @@ async def on_message(message):
                     channel=message.channel, via="Bot command"
                 )
             # ماوە: mute @k 6h  -> دوای ٦ کاتژمێر خۆی unmute دەبێت
+            flt_forget(message.guild.id, target.id)
             reply_text = mod_text(message.guild.id, "mute", target.mention)
             if info["seconds"]:
                 set_timed_mute(message.guild.id, target.id, time.time() + info["seconds"])
@@ -6673,6 +6674,7 @@ HELP_TEXT = {
     ),
     "protect": (
         "🛡 **`/security`**\n└ سیستمی پاراستن: Anti-Spam و Anti-Nuke (دژی سپام و تێکدانی سێرڤەر)، سزا، وایت لیست و لۆگ.\n\n"
+        "🚫 **`/filter`**\n└ وشە قەدەغەکراوەکان: Timeout یان Mute و ئیمبدی ئاگادارکردنەوە.\n\n"
         "🔗 **`/blocklink`**\n└ کەناڵەکانێک دیاری دەکەیت کە لینکی تێدا قەدەغەیە (نامەکە دەسڕدرێتەوە).\n\n"
         "📢 **`/reklam`**\n└ کاتێک کەسێک وشەی Reklam دەنووسێت، بۆتەکە نامەی جوانی ڕێکلام دەنێرێت و ڕۆڵەکانی دیاریکراو تاگ دەکات. "
         "بەشی **Partner**یش هەیە: لە کەناڵی پارتنەر تەنها نامەی لینکی سێرڤەر ڕێگەپێدراوە.\n\n"
@@ -6951,9 +6953,11 @@ def _dt_build_zip(include_templates=True, only_guild=None):
     """ZIP دروست دەکات و bytes دەگەڕێنێتەوە"""
     save_config()
     xp_save_now()
+    reklam_count_save()
     buf = _io.BytesIO()
     with _zipfile.ZipFile(buf, "w", _zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for path, arc in ((CONFIG_FILE, "guild_config.json"), (XP_FILE, "xp_data.json")):
+        for path, arc in ((CONFIG_FILE, "guild_config.json"), (XP_FILE, "xp_data.json"),
+                          (REKLAM_COUNT_FILE, "reklam_count_data.json")):
             if os.path.isfile(path):
                 z.write(path, arc)
         if include_templates and os.path.isdir(CC_DIR):
@@ -6967,6 +6971,90 @@ def _dt_build_zip(include_templates=True, only_guild=None):
             "templates": bool(include_templates),
         }))
     return buf.getvalue()
+
+
+# ---------- وێنە و فایلەکان (کۆماندی بە بۆکس + میدیای ڕێکلام) ----------
+
+_DT_MEDIA_RX = re.compile(
+    r"(cmd_media/\d{15,22}/[0-9a-f]{24}\.[a-z0-9]{1,5}"
+    r"|reklam_media_v2/[0-9a-f]{40}\.(?:gif|png|jpg|jpeg|webp|mp4))")
+
+
+def _dt_media_files():
+    """[(ناو لەناو ZIP, شوێن لەسەر دیسک)]"""
+    out = []
+    for root, prefix in ((CC_MEDIA_DIR, "cmd_media"), (RK_MEDIA_DIR, "reklam_media_v2")):
+        for folder, _, names in os.walk(root):
+            for fn in sorted(names):
+                full = os.path.join(folder, fn)
+                arc = prefix + "/" + os.path.relpath(full, root).replace(os.sep, "/")
+                if _DT_MEDIA_RX.fullmatch(arc):
+                    out.append((arc, full))
+    return out
+
+
+def _dt_add_media(base, limit):
+    """فایلەکان دەخاتە ناو ZIP ی سەرەکی، ئەگەر جێیان نەبووەوە ZIP ی تر دروست دەکات.
+    دەگەڕێنێتەوە: (لیستی ZIP ەکان, ژمارەی فایلی خراوە ناو, ناوی ئەوانەی نەگونجان)"""
+    parts, skipped, added = [], [], 0
+    buf = _io.BytesIO(base)
+    z = _zipfile.ZipFile(buf, "a", _zipfile.ZIP_STORED)
+    size, count = len(base), 0
+    for arc, full in _dt_media_files():
+        need = os.path.getsize(full) + 2 * len(arc) + 200
+        if need + 400 > limit:
+            skipped.append(arc)
+            continue
+        if size + need > limit:
+            z.close()
+            parts.append(buf.getvalue())
+            buf = _io.BytesIO()
+            z = _zipfile.ZipFile(buf, "w", _zipfile.ZIP_STORED)
+            size, count = 400, 0
+        z.write(full, arc)
+        size += need
+        count += 1
+        added += 1
+    z.close()
+    if count or not parts:
+        parts.append(buf.getvalue())
+    return parts, added, skipped
+
+
+def _dt_apply_extra(extra, only_guild=None):
+    """ژمارەی ڕێکلام + فایلەکان. دەگەڕێنێتەوە: (سێرڤەرەکان, ژمارەی فایلی گەڕێندراوە)"""
+    gid = str(only_guild) if only_guild else None
+    guilds, restored = set(), 0
+    counts = extra.get("reklam") or {}
+    for g, v in (counts.get("users") or {}).items():
+        if gid and g != gid:
+            continue
+        _dt_merge(reklam_count_db["users"].setdefault(g, {}), v, num_max=True)
+        guilds.add(g)
+    for b in counts.get("boards") or []:
+        if not isinstance(b, dict) or (gid and str(b.get("g")) != gid):
+            continue
+        if not any(str(x.get("g")) == str(b.get("g")) and str(x.get("m")) == str(b.get("m"))
+                   for x in reklam_count_db["boards"]):
+            reklam_count_db["boards"].append(b)
+    if counts:
+        reklam_count_save()
+    for arc, data in (extra.get("media") or {}).items():
+        prefix, rel = arc.split("/", 1)
+        if prefix == "cmd_media":
+            g = rel.split("/")[0]
+            if gid and g != gid:
+                continue
+            guilds.add(g)
+            path = os.path.join(CC_MEDIA_DIR, rel)
+        else:
+            path = os.path.join(RK_MEDIA_DIR, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+        restored += 1
+    return guilds, restored
 
 
 def _dt_merge(cur, inc, num_max=False):
@@ -6994,12 +7082,13 @@ def _dt_merge(cur, inc, num_max=False):
 
 
 def _dt_read_zip(raw):
-    """ZIP ەکە دەخوێنێتەوە و پشکنینی ئەمنی دەکات. دەگەڕێتەوە: (config, xp, templates{name: bytes})"""
+    """ZIP ەکە دەخوێنێتەوە و پشکنینی ئەمنی دەکات. دەگەڕێتەوە: (config, xp, templates{name: bytes}, extra)"""
     z = _zipfile.ZipFile(_io.BytesIO(raw))
     infos = z.infolist()
     if sum(i.file_size for i in infos) > DATA_MAX_UNZIPPED:
         raise ValueError("فایلەکە زۆر گەورەیە (zip-bomb؟)")
     cfg_in, xp_in, tpls = {}, {}, {}
+    extra = {"reklam": {}, "media": {}}
     found = False
     for i in infos:
         name = i.filename
@@ -7009,6 +7098,12 @@ def _dt_read_zip(raw):
             cfg_in = json.loads(z.read(i).decode("utf-8")); found = True
         elif name == "xp_data.json":
             xp_in = json.loads(z.read(i).decode("utf-8")); found = True
+        elif name == "reklam_count_data.json":
+            extra["reklam"] = json.loads(z.read(i).decode("utf-8")); found = True
+            if not isinstance(extra["reklam"], dict):
+                raise ValueError("ناوەڕۆکی JSON نادروستە")
+        elif _DT_MEDIA_RX.fullmatch(name):
+            extra["media"][name] = z.read(i); found = True
         elif name.startswith("server_templates/"):
             base = name[len("server_templates/"):]
             if "/" in base or "\\" in base or ".." in base or not base.endswith(".json"):
@@ -7017,10 +7112,10 @@ def _dt_read_zip(raw):
         else:
             raise ValueError(f"فایلی نەناسراو لە ZIP: {name}")
     if not found:
-        raise ValueError("guild_config.json یان xp_data.json لەناو ZIP نییە")
+        raise ValueError("هیچ داتایەکی بۆت لەناو ZIP نییە")
     if not isinstance(cfg_in, dict) or not isinstance(xp_in, dict):
         raise ValueError("ناوەڕۆکی JSON نادروستە")
-    return cfg_in, xp_in, tpls
+    return cfg_in, xp_in, tpls, extra
 
 
 def _dt_backup_now():
@@ -7125,14 +7220,24 @@ async def get_data_cmd(interaction: discord.Interaction, templates: bool = True)
             await interaction.followup.send(
                 f"❌ فایلەکە {len(raw)/1048576:.1f}MB یە و لە سنووری Discord گەورەترە.", ephemeral=True)
             return
+        parts, media_count, skipped = await asyncio.to_thread(_dt_add_media, raw, limit)
+        if skipped:
+            note += (f"\n⚠️ **{len(skipped)}** فایل لە سنووری Discord گەورەتر بوو و نەخرایە ناو:\n"
+                     + "\n".join(f"`{n}`" for n in skipped[:10]))
         stamp = _dt.datetime.utcnow().strftime("%Y%m%d-%H%M")
         await interaction.followup.send(
-            f"✅ داتای بۆتەکە ئامادەیە ({len(raw)/1024:.0f}KB)\n"
-            f"سێرڤەرەکان: **{len(config)}**  |  بۆردی XP: **{len(xp_db.get('boards', []))}**{note}\n"
-            f"لە بۆتی نوێ بە `/upload-data` بینێرەوە.",
-            file=discord.File(_io.BytesIO(raw), filename=f"bot-data-{stamp}.zip"),
+            f"✅ داتای بۆتەکە ئامادەیە\n"
+            f"سێرڤەرەکان: **{len(config)}**  |  بۆردی XP: **{len(xp_db.get('boards', []))}**  |  "
+            f"وێنە و فایل: **{media_count}**{note}\n"
+            f"📦 **{len(parts)}** فایلی ZIP ــە، هەموویان دابەزێنە و یەک یەک بە `/upload-data` بینێرەوە.",
             ephemeral=True,
         )
+        for n, data in enumerate(parts, 1):
+            await interaction.followup.send(
+                f"📦 {n} / {len(parts)}",
+                file=discord.File(_io.BytesIO(data), filename=f"bot-data-{stamp}-{n}of{len(parts)}.zip"),
+                ephemeral=True,
+            )
     except Exception as ex:
         print(f"get-data error: {ex}", flush=True)
         await interaction.followup.send(f"❌ هەڵە: {ex}", ephemeral=True)
@@ -7161,15 +7266,17 @@ async def upload_data_cmd(interaction: discord.Interaction, file: discord.Attach
             await interaction.followup.send("❌ فایلەکە زۆر گەورەیە.", ephemeral=True)
             return
         raw = await file.read()
-        cfg_in, xp_in, tpls = _dt_read_zip(raw)
+        cfg_in, xp_in, tpls, extra = _dt_read_zip(raw)
         backup = await asyncio.to_thread(_dt_backup_now)
         stats = _dt_apply(cfg_in, xp_in, tpls, only)
+        extra_guilds, restored = _dt_apply_extra(extra, only)
+        stats["guilds"] |= extra_guilds
         if only and only not in stats["guilds"]:
             msg = f"⚠️ لەناو فایلەکە هیچ داتایەک بۆ سێرڤەری `{only}` نەدۆزرایەوە."
         else:
             msg = (f"✅ داتا تێکەڵ کرا\n"
                    f"سێرڤەر: **{len(stats['guilds'])}**  |  بۆردی نوێ: **{stats['boards']}**  |  "
-                   f"تێمپلەیت: **{stats['templates']}**\n"
+                   f"تێمپلەیت: **{stats['templates']}**  |  وێنە و فایل: **{restored}**\n"
                    f"🗂 backup ی داتای پێشوو: `{os.path.basename(backup)}`")
         await interaction.followup.send(msg, ephemeral=True)
     except (_zipfile.BadZipFile, ValueError, json.JSONDecodeError) as ex:
@@ -7593,7 +7700,7 @@ CC_MAX = 100
 CC_IMG_MAX = 8 * 1024 * 1024
 CC_IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 CC_DISCORD_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
-_CC_ID_RE = re.compile(r"<@!?\d{15,22}>|\d{15,22}")
+_CMD_ID_RE = re.compile(r"<@!?\d{15,22}>|\d{15,22}")
 
 
 def cc2_get(gid, name):
@@ -8441,7 +8548,7 @@ def cc_match(cmds, content, is_reply):
         if not wants_target:
             continue
         nick_ok = action == "give" and c.get("set_nick")
-        if _CC_ID_RE.fullmatch(rest[0]):
+        if _CMD_ID_RE.fullmatch(rest[0]):
             if len(rest) == 1 or nick_ok:
                 return c, rest
         elif nick_ok and is_reply:
@@ -8501,7 +8608,7 @@ async def custom_cmd_on_message(message):
         return
 
     target = None
-    if rest and _CC_ID_RE.fullmatch(rest[0]):
+    if rest and _CMD_ID_RE.fullmatch(rest[0]):
         uid = int(re.sub(r"\D", "", rest[0]))
         target = message.guild.get_member(uid) or discord.utils.get(message.mentions, id=uid)
         rest = rest[1:]
@@ -9054,6 +9161,536 @@ async def ship_file(a, b, percent):
     except Exception as e:
         print(f"ship image error: {e}", flush=True)
         return None
+
+
+# =========================================================
+# 35. /filter  —  وشە قەدەغەکراوەکان
+# =========================================================
+# هەر کەس وشەیەکی قەدەغەکراو بنووسێت: سزا (Timeout / Mute) + ئیمبدی سپی لە کەناڵی دیاریکراو
+# کاتێک ماوەکە تەواو بوو: ئیمبدی سەوزی کاڵ
+# ڕزگاربوو: خاوەن، Administrator، Developer و ڕۆڵە دیاریکراوەکان
+
+import unicodedata as _unicodedata
+
+FLT_WHITE = 0xFFFFFF
+FLT_GREEN = 0x90EE90
+FLT_MAX_WORDS = 500
+FLT_DEFAULT_TEXTS = {
+    "bad_title": "",
+    "bad_text": "{user}\nwshay nashyaw yan wshay qadagha krawt bakar henawa",
+    "bad_footer": "",
+    "end_title": "szakat tawaw bw",
+    "end_text": "{user}",
+    "end_footer": "",
+}
+_flt_busy = set()          # (guild_id, user_id) کە ئێستا سزا دەدرێن
+_flt_regex_cache = {}
+
+
+def get_flt(gid):
+    f = cfg(gid).setdefault("filter", {})
+    f.setdefault("enabled", True)
+    f.setdefault("words", [])
+    f.setdefault("channel", None)          # None = هەمان کەناڵی نامەکە
+    f.setdefault("punish", "timeout")      # timeout / mute
+    f.setdefault("seconds", 600)
+    f.setdefault("label", "10m")
+    f.setdefault("delete", False)          # نامە خراپەکە بسڕدرێتەوە؟
+    f.setdefault("inside", False)          # False = تەنها وشەی تەواو ، True = لەناو وشەی تریشدا
+    f.setdefault("exempt_roles", [])
+    f.setdefault("texts", {})
+    f.setdefault("active", {})             # user_id -> سزای چالاک
+    return f
+
+
+def flt_text(gid, key):
+    t = get_flt(gid)["texts"].get(key)
+    return FLT_DEFAULT_TEXTS[key] if t is None else t
+
+
+# ---------- دۆزینەوەی وشە ----------
+
+_FLT_STRIP_RX = re.compile("[​-‏⁠﻿­ـً-ْٰ]")
+_FLT_LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"})
+
+
+def flt_normalize(text):
+    t = _unicodedata.normalize("NFKC", text).lower()
+    t = _FLT_STRIP_RX.sub("", t).translate(_FLT_LETTERS)
+    return " ".join(t.split())
+
+
+def flt_find(words, content, inside=False):
+    """یەکەم وشەی قەدەغەکراو کە لە نامەکەدا هەیە، یان None"""
+    if not words or not content:
+        return None
+    base = flt_normalize(content)
+    # پیتی دووبارەکراوە (baaaad -> bad)
+    texts = (base, re.sub(r"(.)\1{2,}", r"\1", base))
+    for word in words:
+        key = (word, inside)
+        rx = _flt_regex_cache.get(key)
+        if rx is None:
+            norm = flt_normalize(word)
+            if not norm:
+                continue
+            pat = re.escape(norm)
+            if not inside:
+                if re.match(r"\w", norm[0]):
+                    pat = r"(?<!\w)" + pat
+                if re.match(r"\w", norm[-1]):
+                    pat += r"(?!\w)"
+            rx = _flt_regex_cache[key] = re.compile(pat)
+        if any(rx.search(t) for t in texts):
+            return word
+    return None
+
+
+def flt_is_exempt(member):
+    if is_dev(member) or member.guild_permissions.administrator:
+        return True
+    allowed = get_flt(member.guild.id)["exempt_roles"]
+    return any(r.id in allowed for r in member.roles)
+
+
+# ---------- ئیمبدەکان ----------
+
+def flt_embed(guild_id, member, kind, punishment, label, word=""):
+    """kind = bad / end"""
+    def fill(t):
+        for k, v in (("{user}", member.mention), ("{punishment}", punishment), ("{time}", label),
+                     ("{word}", f"||{discord.utils.escape_markdown(word)}||" if word else "")):
+            t = t.replace(k, v)
+        return t
+
+    field = "Punishment" if kind == "bad" else "Status"
+    e = discord.Embed(color=FLT_WHITE if kind == "bad" else FLT_GREEN)
+    title = flt_text(guild_id, f"{kind}_title")
+    if title:
+        e.title = title[:256]            # سەردێڕ mention پیشان نادات
+    desc = fill(flt_text(guild_id, f"{kind}_text"))
+    if desc:
+        e.description = desc[:4000]
+    e.add_field(name=field, value=punishment, inline=False)
+    footer = flt_text(guild_id, f"{kind}_footer")
+    if footer:
+        e.set_footer(text=footer.replace("{time}", label)[:2000])
+    e.set_thumbnail(url=member.display_avatar.url)
+    return e
+
+
+async def flt_post(guild, member, channel_id, embed):
+    channel = guild.get_channel_or_thread(channel_id) if channel_id else None
+    if channel is None:
+        return
+    try:
+        await channel.send(content=member.mention, embed=embed,
+                           allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False))
+    except Exception as ex:
+        print(f"filter send error: {ex}", flush=True)
+
+
+# ---------- سزادان ----------
+
+async def flt_punish(message, member, word):
+    guild = message.guild
+    f = get_flt(guild.id)
+    seconds, label, kind = f["seconds"], f["label"], f["punish"]
+    target_channel = f["channel"] if f["channel"] and guild.get_channel_or_thread(f["channel"]) else message.channel.id
+    done = False
+    try:
+        if kind == "timeout":
+            if not block_reason(guild, member, "moderate_members"):
+                until = discord.utils.utcnow() + datetime.timedelta(seconds=seconds)
+                await member.timeout(until, reason="Filter: banned word")
+                done = True
+        else:
+            role = await get_or_create_muted_role(guild)
+            if not block_reason(guild, member, "manage_roles", role):
+                if role not in member.roles:
+                    mark_cmd_mute(member.id)
+                    await member.add_roles(role, reason="Filter: banned word")
+                    await log_mute_event(guild, member, "Filter (automatic)", True,
+                                         channel=message.channel, via="Filter")
+                    done = True
+    except Exception as ex:
+        print(f"filter punish error: {ex}", flush=True)
+
+    if done:
+        f["active"][str(member.id)] = {"end": time.time() + seconds, "kind": kind,
+                                       "label": label, "channel": target_channel}
+        save_config()
+        punishment = f"{'Timed out' if kind == 'timeout' else 'Muted'} for {label}"
+    else:
+        punishment = "No punishment (bot is missing permission)"
+    await flt_post(guild, member, target_channel,
+                   flt_embed(guild.id, member, "bad", punishment, label, word))
+
+
+async def flt_check_message(message):
+    if message.author.bot or message.guild is None or not message.content:
+        return
+    if not isinstance(message.author, discord.Member):
+        return
+    f = get_flt(message.guild.id)
+    if not f["enabled"] or not f["words"]:
+        return
+    member = message.author
+    if flt_is_exempt(member):
+        return
+    word = flt_find(f["words"], message.content, f["inside"])
+    if not word:
+        return
+    if f["delete"]:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+    key = (message.guild.id, member.id)
+    # ئەگەر ئێستا سزا دەدرێت یان سزای هەیە، دووبارە ئیمبد نانێردرێت
+    if key in _flt_busy or str(member.id) in f["active"] or member.is_timed_out():
+        return
+    mute_role = get_mute_role(message.guild)
+    if mute_role and mute_role in member.roles:
+        return
+    _flt_busy.add(key)
+    try:
+        await flt_punish(message, member, word)
+    finally:
+        _flt_busy.discard(key)
+
+
+async def flt_on_edit(before, after):
+    if before.content != after.content:
+        await flt_check_message(after)
+
+
+# ---------- کۆتایی سزا ----------
+
+def flt_forget(guild_id, user_id):
+    """سزاکە بە دەست گۆڕدرا (وەک mute ی نوێ)، فلتەر وازی لێدەهێنێت"""
+    if get_flt(guild_id)["active"].pop(str(user_id), None) is not None:
+        save_config()
+
+
+async def flt_finish(guild, user_id):
+    f = get_flt(guild.id)
+    rec = f["active"].pop(str(user_id), None)
+    if rec is None:
+        return
+    save_config()
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.NotFound:
+            return
+        except Exception as ex:
+            print(f"filter finish error: {ex}", flush=True)
+            f["active"][str(user_id)] = rec          # دواتر دووبارە هەوڵ دەدرێتەوە
+            return
+    if rec["kind"] == "mute":
+        # ئەگەر mute ی کاتیی تر هێشتا ماوە، ڕۆڵەکە لامەبە
+        if cfg(guild.id)["timed_mutes"].get(str(user_id), 0) > time.time():
+            return
+        role = get_mute_role(guild)
+        if role and role in member.roles:
+            try:
+                mark_cmd_mute(user_id)
+                await member.remove_roles(role, reason="Filter: mute ended")
+                await log_mute_event(guild, member, "Filter (time ended)", False, via="Filter")
+            except discord.Forbidden:
+                print(f"filter unmute: no permission for {user_id}", flush=True)
+                return
+            except Exception as ex:
+                print(f"filter unmute error: {ex}", flush=True)
+                f["active"][str(user_id)] = rec
+                return
+    status = "Timeout removed" if rec["kind"] == "timeout" else "Mute removed"
+    await flt_post(guild, member, rec["channel"],
+                   flt_embed(guild.id, member, "end", status, rec["label"]))
+
+
+@_tasks.loop(seconds=5)
+async def flt_loop():
+    now = time.time()
+    for gid_s in list(config.keys()):
+        d = config.get(gid_s)
+        if not isinstance(d, dict) or not (d.get("filter") or {}).get("active"):
+            continue
+        guild = bot.get_guild(int(gid_s))
+        if guild is None:
+            continue
+        for uid_s, rec in list(d["filter"]["active"].items()):
+            if rec["end"] <= now:
+                try:
+                    await flt_finish(guild, int(uid_s))
+                except Exception as ex:
+                    print(f"filter loop error: {ex}", flush=True)
+
+
+async def flt_start():
+    if not flt_loop.is_running():
+        flt_loop.start()
+
+
+async def flt_on_member_update(before, after):
+    """ئەگەر سزاکە پێش کاتی خۆی بە دەست لادرا"""
+    rec = get_flt(after.guild.id)["active"].get(str(after.id))
+    if rec is None:
+        return
+    if rec["kind"] == "timeout":
+        if before.timed_out_until != after.timed_out_until:
+            if after.is_timed_out():
+                rec["end"] = after.timed_out_until.timestamp()
+                save_config()
+            else:
+                await flt_finish(after.guild, after.id)
+    else:
+        role = get_mute_role(after.guild)
+        if role and role in before.roles and role not in after.roles:
+            await flt_finish(after.guild, after.id)
+
+
+async def flt_on_member_join(member):
+    """دەرچوون و گەڕانەوە mute لانابات"""
+    rec = get_flt(member.guild.id)["active"].get(str(member.id))
+    if rec and rec["kind"] == "mute" and rec["end"] > time.time():
+        role = get_mute_role(member.guild)
+        if role:
+            try:
+                mark_cmd_mute(member.id)
+                await member.add_roles(role, reason="Filter: mute still active")
+            except Exception as ex:
+                print(f"filter rejoin error: {ex}", flush=True)
+
+
+bot.add_listener(flt_check_message, "on_message")
+bot.add_listener(flt_on_edit, "on_message_edit")
+bot.add_listener(flt_on_member_update, "on_member_update")
+bot.add_listener(flt_on_member_join, "on_member_join")
+bot.add_listener(flt_start, "on_ready")
+
+
+# ---------- پانێلی /filter ----------
+
+def flt_panel_embed(guild):
+    f = get_flt(guild.id)
+    words = "، ".join(discord.utils.escape_markdown(w) for w in f["words"])
+    if len(words) > 1500:
+        words = words[:1500] + " ..."
+    roles = " ".join(f"<@&{r}>" for r in f["exempt_roles"][:30]) or "—"
+    channel = f"<#{f['channel']}>" if f["channel"] else "هەمان کەناڵی نامەکە"
+    e = discord.Embed(title="🚫 /filter", color=FLT_WHITE, description=(
+        f"**دۆخ:** {'✅ کارایە' if f['enabled'] else '❌ ناکارایە'}\n"
+        f"**کەناڵی ئیمبد:** {channel}\n"
+        f"**سزا:** {'Timeout' if f['punish'] == 'timeout' else 'Mute'} ⋅ **ماوە:** {f['label']}\n"
+        f"**گەڕان:** {'لەناو وشەی تریشدا' if f['inside'] else 'تەنها وشەی تەواو'}\n"
+        f"**سڕینەوەی نامەکە:** {'✅' if f['delete'] else '❌'}\n"
+        f"**ڕۆڵی ڕزگاربوو:** {roles}\n"
+        f"-# خاوەن، Administrator و Developer هەمیشە ڕزگاربوون\n\n"
+        f"**وشەکان ({len(f['words'])}):** ||{words or '—'}||"))
+    return e
+
+
+async def flt_refresh(interaction, view):
+    await interaction.response.edit_message(embed=flt_panel_embed(view.guild),
+                                            view=FltView(view.guild, view.author_id))
+
+
+class FltWordsModal(discord.ui.Modal):
+    def __init__(self, view, remove):
+        super().__init__(title="لابردنی وشە" if remove else "زیادکردنی وشە")
+        self.fv, self.remove = view, remove
+        self.words = discord.ui.TextInput(label="هەر وشەیەک لە دێڕێک (یان بە کۆما)",
+                                          style=discord.TextStyle.paragraph, max_length=3000)
+        self.add_item(self.words)
+
+    async def on_submit(self, interaction):
+        if not is_dev(interaction.user):
+            await deny_interaction(interaction); return
+        f = get_flt(self.fv.guild.id)
+        items = [w.strip()[:100] for w in re.split(r"[\n,،]+", self.words.value) if flt_normalize(w)]
+        if self.remove:
+            gone = {flt_normalize(w) for w in items}
+            f["words"] = [w for w in f["words"] if flt_normalize(w) not in gone]
+        else:
+            have = {flt_normalize(w) for w in f["words"]}
+            for w in items:
+                if flt_normalize(w) not in have and len(f["words"]) < FLT_MAX_WORDS:
+                    f["words"].append(w)
+                    have.add(flt_normalize(w))
+        save_config()
+        await flt_refresh(interaction, self.fv)
+
+
+class FltTimeModal(discord.ui.Modal, title="ماوەی سزا"):
+    def __init__(self, view):
+        super().__init__()
+        self.fv = view
+        self.time_in = discord.ui.TextInput(label="وەک: 30s ، 10m ، 2h ، 1d", max_length=10,
+                                            default=get_flt(view.guild.id)["label"])
+        self.add_item(self.time_in)
+
+    async def on_submit(self, interaction):
+        if not is_dev(interaction.user):
+            await deny_interaction(interaction); return
+        dur = parse_duration(self.time_in.value)
+        if not dur or dur[0] > MAX_TIMEOUT_SECONDS:
+            await interaction.response.send_message("❌ ماوەکە هەڵەیە، وەک `10m` (تا `28d`).", ephemeral=True)
+            return
+        f = get_flt(self.fv.guild.id)
+        f["seconds"], f["label"] = dur
+        save_config()
+        await flt_refresh(interaction, self.fv)
+
+
+class FltTextModal(discord.ui.Modal):
+    def __init__(self, view, kind):
+        super().__init__(title="ئیمبدی سزادان" if kind == "bad" else "ئیمبدی تەواوبوونی سزا")
+        self.fv, self.kind = view, kind
+        gid = view.guild.id
+        self.inputs = {}
+        for part, label, limit, style in (
+                ("title", "سەردێڕ (بەتاڵ = هیچ)", 256, discord.TextStyle.short),
+                ("text", "تێکست: {user} {punishment} {time} {word}", 1500, discord.TextStyle.paragraph),
+                ("footer", "نووسینی خوارەوە ({time})", 200, discord.TextStyle.short)):
+            item = discord.ui.TextInput(label=label, max_length=limit, style=style, required=False,
+                                        default=flt_text(gid, f"{kind}_{part}") or None)
+            self.inputs[part] = item
+            self.add_item(item)
+
+    async def on_submit(self, interaction):
+        if not is_dev(interaction.user):
+            await deny_interaction(interaction); return
+        texts = get_flt(self.fv.guild.id)["texts"]
+        for part, item in self.inputs.items():
+            texts[f"{self.kind}_{part}"] = item.value.strip()
+        save_config()
+        f = get_flt(self.fv.guild.id)
+        word = "Timed out" if f["punish"] == "timeout" else "Muted"
+        status = ("Timeout removed" if f["punish"] == "timeout" else "Mute removed")
+        sample = flt_embed(self.fv.guild.id, interaction.user, self.kind,
+                           f"{word} for {f['label']}" if self.kind == "bad" else status, f["label"], "word")
+        await flt_refresh(interaction, self.fv)
+        await interaction.followup.send("👁 Preview", embed=sample, ephemeral=True)
+
+
+class FltChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self):
+        super().__init__(placeholder="📢 کەناڵی ئیمبد (بەتاڵ = هەمان کەناڵ)", min_values=0, max_values=1, row=0,
+                         channel_types=[discord.ChannelType.text, discord.ChannelType.news])
+
+    async def callback(self, interaction):
+        get_flt(self.view.guild.id)["channel"] = self.values[0].id if self.values else None
+        save_config()
+        await flt_refresh(interaction, self.view)
+
+
+class FltPunishSelect(discord.ui.Select):
+    def __init__(self, current):
+        super().__init__(placeholder="⚖️ جۆری سزا", row=1, options=[
+            discord.SelectOption(label="Timeout", value="timeout", default=current == "timeout"),
+            discord.SelectOption(label="Mute", value="mute", default=current == "mute")])
+
+    async def callback(self, interaction):
+        get_flt(self.view.guild.id)["punish"] = self.values[0]
+        save_config()
+        await flt_refresh(interaction, self.view)
+
+
+class FltRoleSelect(discord.ui.RoleSelect):
+    def __init__(self):
+        super().__init__(placeholder="🛡 ڕۆڵی ڕزگاربوو (زیاد / لابردن)", min_values=1, max_values=25, row=2)
+
+    async def callback(self, interaction):
+        current = get_flt(self.view.guild.id)["exempt_roles"]
+        for r in self.values:
+            if r.id in current:
+                current.remove(r.id)
+            elif not r.is_default():
+                current.append(r.id)
+        save_config()
+        await flt_refresh(interaction, self.view)
+
+
+class FltView(SecBaseView):                      # تەنها Owner / Developer
+    def __init__(self, guild, author_id):
+        super().__init__(guild, author_id)
+        f = get_flt(guild.id)
+        self.add_item(FltChannelSelect())
+        self.add_item(FltPunishSelect(f["punish"]))
+        self.add_item(FltRoleSelect())
+        self.toggle_btn.label = "ناکاراکردن" if f["enabled"] else "کاراکردن"
+        self.inside_btn.label = "تەنها وشەی تەواو" if f["inside"] else "لەناو وشەشدا"
+        self.delete_btn.label = "نەسڕدرێتەوە" if f["delete"] else "نامەکە بسڕەوە"
+
+    def _flip(self, key):
+        f = get_flt(self.guild.id)
+        f[key] = not f[key]
+        save_config()
+
+    @discord.ui.button(label="وشە زیاد بکە", emoji="➕", style=discord.ButtonStyle.success, row=3)
+    async def add_btn(self, interaction, button):
+        await interaction.response.send_modal(FltWordsModal(self, False))
+
+    @discord.ui.button(label="وشە لاببە", emoji="➖", style=discord.ButtonStyle.danger, row=3)
+    async def remove_btn(self, interaction, button):
+        await interaction.response.send_modal(FltWordsModal(self, True))
+
+    @discord.ui.button(label="ماوە", emoji="⏱", style=discord.ButtonStyle.primary, row=3)
+    async def time_btn(self, interaction, button):
+        await interaction.response.send_modal(FltTimeModal(self))
+
+    @discord.ui.button(label="ON/OFF", style=discord.ButtonStyle.secondary, row=3)
+    async def toggle_btn(self, interaction, button):
+        self._flip("enabled")
+        await flt_refresh(interaction, self)
+
+    @discord.ui.button(label="Preview", emoji="👁", style=discord.ButtonStyle.secondary, row=3)
+    async def preview_btn(self, interaction, button):
+        gid = self.guild.id
+        f = get_flt(gid)
+        timeout = f["punish"] == "timeout"
+        punishment = f"{'Timed out' if timeout else 'Muted'} for {f['label']}"
+        status = "Timeout removed" if timeout else "Mute removed"
+        word = f["words"][-1] if f["words"] else "word"
+        nobody = discord.AllowedMentions.none()          # Preview کەس تاگ ناکات
+        await interaction.response.send_message(
+            content=f"👁 **کاتی سزادان**\n{interaction.user.mention}",
+            embed=flt_embed(gid, interaction.user, "bad", punishment, f["label"], word),
+            allowed_mentions=nobody, ephemeral=True)
+        await interaction.followup.send(
+            content=f"👁 **کاتی تەواوبوونی سزا**\n{interaction.user.mention}",
+            embed=flt_embed(gid, interaction.user, "end", status, f["label"]),
+            allowed_mentions=nobody, ephemeral=True)
+
+    @discord.ui.button(label="ئیمبدی سزا", emoji="✏️", style=discord.ButtonStyle.secondary, row=4)
+    async def bad_btn(self, interaction, button):
+        await interaction.response.send_modal(FltTextModal(self, "bad"))
+
+    @discord.ui.button(label="ئیمبدی تەواوبوون", emoji="✅", style=discord.ButtonStyle.secondary, row=4)
+    async def end_btn(self, interaction, button):
+        await interaction.response.send_modal(FltTextModal(self, "end"))
+
+    @discord.ui.button(label="گەڕان", emoji="🔎", style=discord.ButtonStyle.secondary, row=4)
+    async def inside_btn(self, interaction, button):
+        self._flip("inside")
+        await flt_refresh(interaction, self)
+
+    @discord.ui.button(label="سڕینەوە", emoji="🗑", style=discord.ButtonStyle.secondary, row=4)
+    async def delete_btn(self, interaction, button):
+        self._flip("delete")
+        await flt_refresh(interaction, self)
+
+
+@bot.tree.command(name="filter", description="وشە قەدەغەکراوەکان، سزا و ئیمبدەکەی")
+@app_commands.guild_only()
+async def filter_cmd(interaction: discord.Interaction):
+    if not is_dev(interaction.user):
+        await deny_interaction(interaction); return
+    await interaction.response.send_message(embed=flt_panel_embed(interaction.guild),
+                                            view=FltView(interaction.guild, interaction.user.id), ephemeral=True)
 
 
 # =========================================================
