@@ -7836,14 +7836,56 @@ def cc_box_has_embed(box):
     return any(box.get(k) for k in ("title", "desc", "footer", "image", "thumb"))
 
 
+def cc_box_v2(box, user_mention):
+    """بۆکسێکی هاوشێوەی ئیمبد بە Components V2 — ڤیدیۆ لەناو بۆکسەکەدا لە ژێر نووسینەکان دادەنرێت"""
+    def fill(t):
+        return (t or "").replace("{user}", user_mention)
+
+    color = box.get("color")
+    children = []
+    head = []
+    if box.get("title"):
+        head.append("## " + fill(box["title"])[:250])
+    if box.get("desc"):
+        head.append(fill(box["desc"])[:3300])
+    if head:
+        text = "\n".join(head)
+        if box.get("thumb"):
+            children.append(discord.ui.Section(text, accessory=discord.ui.Thumbnail(
+                media=f"attachment://thumb.{box['thumb']['ext']}")))
+        else:
+            children.append(discord.ui.TextDisplay(text))
+    elif box.get("thumb"):
+        children.append(discord.ui.Section("\u200b", accessory=discord.ui.Thumbnail(
+            media=f"attachment://thumb.{box['thumb']['ext']}")))
+    gallery = discord.ui.MediaGallery()
+    if box.get("image"):
+        gallery.add_item(media=f"attachment://image.{box['image']['ext']}")
+    if box.get("video"):
+        gallery.add_item(media=f"attachment://video.{box['video']['ext']}")
+    children.append(gallery)
+    if box.get("footer"):
+        children.append(discord.ui.TextDisplay("-# " + box["footer"][:300]))
+    view = discord.ui.LayoutView(timeout=None)
+    content = fill(box.get("content"))
+    if content:
+        view.add_item(discord.ui.TextDisplay(content[:900]))
+    view.add_item(discord.ui.Container(*children, accent_colour=discord.Colour(0xFFFFFF if color is None else color)))
+    return view
+
+
 def cc_box_message(box, user_mention, loader):
     """kwargs بۆ send. loader(item) -> bytes"""
     kw = {}
-    content = (box.get("content") or "").replace("{user}", user_mention)
-    if content:
-        kw["content"] = content[:2000]
-    if cc_box_has_embed(box):
-        kw["embed"] = cc_box_embed(box, user_mention)
+    use_v2 = bool(box.get("video")) and hasattr(discord.ui, "Container") and hasattr(discord.ui, "LayoutView")
+    if use_v2:
+        kw["view"] = cc_box_v2(box, user_mention)
+    else:
+        content = (box.get("content") or "").replace("{user}", user_mention)
+        if content:
+            kw["content"] = content[:2000]
+        if cc_box_has_embed(box):
+            kw["embed"] = cc_box_embed(box, user_mention)
     files = []
     for key in ("image", "thumb", "video"):
         item = box.get(key)
