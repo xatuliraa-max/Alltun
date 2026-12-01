@@ -1924,6 +1924,10 @@ async def regri(interaction: discord.Interaction, member: discord.Member, action
 SEC_MODULES = {
     "spam": ("Anti-Spam", True, 5, 5, 10,
              "Limit = چەند نامە ڕێگەپێدراوە لە Seconds چرکەدا. زیاتر بنێرێت = سزا + سڕینەوەی نامەکان"),
+    "app_spam": ("Anti-App-Spam", True, 5, 10, 60,
+                 "سپامی ئەپ/بۆت: Limit = چەند وەڵامی ئەپ بۆ یەک کەس لە Seconds چرکەدا. سزا: Ban"),
+    "multi_chat": ("Anti-Multi-Chat", False, 3, 10, 30,
+                   "سپام لە چەند چات: Limit = چەند چاتی جیاواز لە Seconds چرکەدا (نموونە: 3 چات لە 10 چرکە)"),
     "mention": ("Anti-Mention", True, 5, 0, 10,
                 "Limit = زۆرترین تاگ لە یەک نامەدا (Seconds بەکارنایەت)"),
     "invite": ("Anti-Invite", True, 1, 60, 30,
@@ -1948,6 +1952,8 @@ SEC_ROLE_REMOVE_DEFAULT = {"chan_delete", "ban", "kick"}
 
 SEC_PUNISH_ORDER = ["timeout", "kick", "ban", "none"]
 SEC_PUNISH_LABELS = {"timeout": "Timeout", "kick": "Kick", "ban": "Ban", "none": "Warning only"}
+# per-module punishment: "default" = follow the global Punishment button
+SEC_MOD_PUNISH_ORDER = ["default", "timeout", "kick", "ban", "none"]
 
 SEC_INVITE_RX = re.compile(r"(discord\.gg|discord(?:app)?\.com/invite)/[\w-]+", re.I)
 SEC_LINK_RX = re.compile(r"https?://\S+", re.I)
@@ -1955,6 +1961,9 @@ SEC_LINK_RX = re.compile(r"https?://\S+", re.I)
 _sec_hits = defaultdict(deque)
 _sec_details = defaultdict(list)
 _sec_spam = defaultdict(deque)
+_sec_multi = defaultdict(deque)                         # (guild, user) -> (time, message)
+_sec_app = defaultdict(lambda: deque(maxlen=300))       # (guild, user) -> (time, app message)
+_sec_app_block = {}                                     # (guild, user) -> delete app messages until
 
 
 def get_sec(gid):
@@ -1971,6 +1980,7 @@ def get_sec(gid):
         m = mods.setdefault(k, {"enabled": en, "limit": lim, "seconds": sec, "timeout": tmo})
         m.setdefault("timeout", tmo)
         m.setdefault("remove_roles", k in SEC_ROLE_REMOVE_DEFAULT)
+        m.setdefault("punish", "ban" if k == "app_spam" else "default")
         m.setdefault("wl_users", [])
         m.setdefault("wl_roles", [])
         m.setdefault("wl_channels", [])
@@ -2041,10 +2051,17 @@ async def sec_send_warning(guild, embed):
         pass
 
 
+def sec_punish_of(s, m):
+    p = m.get("punish", "default")
+    return s["punish"] if p == "default" else p
+
+
 async def sec_punish(guild, uid, key, count):
     s = get_sec(guild.id)
     m = s["modules"][key]
     label = SEC_MODULES[key][0]
+    p = sec_punish_of(s, m)
+    reason = f"Security: {label}"
     results = []
 
     member = guild.get_member(uid)
@@ -2055,57 +2072,55 @@ async def sec_punish(guild, uid, key, count):
             member = None
 
     if member is None:
-        results.append("⚠ ئەندامەکە لە سێرڤەر نەماوە.")
+        if p == "ban":
+            try:
+                await guild.ban(discord.Object(id=uid), reason=reason, delete_message_seconds=0)
+                results.append("🔨 Banned")
+            except Exception:
+                results.append("❌ Ban failed — check bot permissions")
+        else:
+            results.append("ℹ️ User is not in the server")
     else:
         me = guild.me
-        reason = f"Security: {label}"
-
-        # ---- remove roles ----
-        if m["remove_roles"]:
+        # roles are pointless to remove when the user is kicked / banned anyway
+        if m["remove_roles"] and p not in ("ban", "kick"):
             roles = [r for r in member.roles
                      if not r.is_default() and not r.managed and r < me.top_role]
             if roles:
                 try:
                     await member.remove_roles(*roles, reason=reason)
-                    results.append("✅ ڕۆڵەکانی لابرا: " + ", ".join(f"`{r.name}`" for r in roles))
+                    results.append(f"🎭 Roles removed ({len(roles)})")
                 except Exception:
-                    results.append("❌ نەتوانرا ڕۆڵەکان لابدرێن (ڕۆڵی بۆتەکە بەرز بکەرەوە).")
-            else:
-                results.append("ℹ️ ڕۆڵێک نەبوو بۆ لابردن.")
-        else:
-            results.append("ℹ️ لابردنی ڕۆڵ بۆ ئەم بەشە OFF ـە.")
-
-        # ---- timeout / kick / ban ----
-        p = s["punish"]
+                    results.append("⚠ Couldn't remove roles — raise the bot's role")
         try:
             if p == "timeout":
                 mins = max(1, min(int(m["timeout"]), 40320))
                 await member.timeout(datetime.timedelta(minutes=mins), reason=reason)
-                results.append(f"✅ Timeout بۆ `{mins}` خولەک.")
+                results.append(f"⏳ Timeout · {mins}m")
             elif p == "kick":
                 await member.kick(reason=reason)
-                results.append("✅ Kick کرا.")
+                results.append("👢 Kicked")
             elif p == "ban":
                 await member.ban(reason=reason, delete_message_seconds=0)
-                results.append("✅ Ban کرا.")
+                results.append("🔨 Banned")
+            else:
+                results.append("⚠ Warning only")
         except Exception:
-            results.append(f"❌ نەتوانرا `{SEC_PUNISH_LABELS[p]}` بکرێت (مۆڵەت / ڕۆڵی بۆتەکە).")
+            results.append(f"❌ {SEC_PUNISH_LABELS[p]} failed — check bot role / permissions")
 
     details = _sec_details.pop((guild.id, uid), [])
-    window = f"لە `{m['seconds']}` چرکەدا" if m["seconds"] > 0 else "لە یەک نامەدا"
+    window = f"{m['seconds']}s" if m["seconds"] > 0 else "1 message"
     embed = discord.Embed(
-        title="🛡️ Security Warning",
-        description=(
-            f"**Member:** <@{uid}>\n"
-            f"**بەش:** {label}\n\n"
-            f"**هۆکاری سزا:**\n"
-            f"ئەم ئەندامە {window} `{count}` جار ئەم کارەی کرد، لە کاتێکدا Limit ـەکە `{m['limit']}` ـە.\n\n"
-            f"**چی کرد:**\n" + ("\n".join(details) or "—") +
-            "\n\n**سزا:**\n" + "\n".join(results)
-        ),
+        title="🛡️ Security Alert",
+        description=f"<@{uid}> · `{uid}`",
         color=discord.Color.red(),
         timestamp=datetime.datetime.now(datetime.timezone.utc)
     )
+    embed.add_field(name="Module", value=label)
+    embed.add_field(name="Count", value=f"`{count}` in {window}\nlimit `{m['limit']}`")
+    embed.add_field(name="Action", value="\n".join(results) or "—", inline=False)
+    if details:
+        embed.add_field(name="Details", value="\n".join(details[-3:])[:1000], inline=False)
     embed.set_footer(text="Security")
     if member:
         add_user_thumbnail(embed, member)
@@ -2143,8 +2158,80 @@ async def sec_safe_delete(message):
         pass
 
 
+async def sec_bulk_delete(msgs):
+    by_ch = defaultdict(list)
+    for x in msgs:
+        by_ch[x.channel].append(x)
+    for ch, lst in by_ch.items():
+        try:
+            if len(lst) == 1:
+                await lst[0].delete()
+            else:
+                await ch.delete_messages(lst)
+        except Exception:
+            for x in lst:
+                await sec_safe_delete(x)
+
+
+def sec_app_actor(message):
+    """The real user who triggered an app / bot reply (slash command, button ...)."""
+    md = getattr(message, "interaction_metadata", None)
+    u = getattr(md, "user", None) if md else None
+    if u is None:
+        old = getattr(message, "interaction", None)
+        u = getattr(old, "user", None) if old else None
+    return u
+
+
+async def sec_app_spam(message):
+    """Spam made through an app (also user-installed apps) or by a bot.
+    The punishment goes to the user who ran the app, or to the bot itself."""
+    guild = message.guild
+    app = message.author
+    if app.id == bot.user.id:
+        return
+    s = get_sec(guild.id)
+    m = s["modules"]["app_spam"]
+    if not (s["enabled"] and m["enabled"]):
+        return
+
+    actor = sec_app_actor(message)
+    uid = actor.id if actor else app.id
+    for who in {uid, app.id}:
+        if sec_exempt(guild, who) or sec_mod_exempt(guild, who, "app_spam", message.channel):
+            return
+
+    now = time.time()
+    key = (guild.id, uid)
+    if _sec_app_block.get(key, 0) > now:          # already punished: keep cleaning up
+        await sec_safe_delete(message)
+        return
+
+    win = m["seconds"] if m["seconds"] > 0 else 10
+    dq = _sec_app[key]
+    dq.append((now, message))
+    while dq and now - dq[0][0] > win:
+        dq.popleft()
+    if len(dq) <= m["limit"]:
+        return
+
+    msgs = [x[1] for x in dq]
+    dq.clear()
+    _sec_app_block[key] = now + 120
+    await sec_bulk_delete(msgs)
+    names = ", ".join(sorted({str(x.author) for x in msgs})[:3])
+    if actor:
+        sec_add_detail(guild.id, uid, f"🤖 Spammed app **{names}** ({len(msgs)} replies)")
+    else:
+        sec_add_detail(guild.id, uid, f"🤖 Bot/app spam ({len(msgs)} messages)")
+    await sec_punish(guild, uid, "app_spam", len(msgs))
+
+
 async def sec_on_message(message):
-    if message.author.bot or message.guild is None:
+    if message.guild is None:
+        return
+    if message.author.bot:
+        await sec_app_spam(message)
         return
 
     guild = message.guild
@@ -2164,7 +2251,7 @@ async def sec_on_message(message):
         cnt = len(message.mentions) + len(message.role_mentions) + (1 if message.mention_everyone else 0)
         if cnt > mods["mention"]["limit"]:
             await sec_safe_delete(message)
-            sec_add_detail(guild.id, uid, f"📢 {cnt} تاگی کرد لە یەک نامەدا لە {message.channel.mention}")
+            sec_add_detail(guild.id, uid, f"📢 {cnt} mentions in one message ({message.channel.mention})")
             await sec_punish(guild, uid, "mention", cnt)
             return
 
@@ -2174,17 +2261,17 @@ async def sec_on_message(message):
             await sec_safe_delete(message)
             done = await sec_register(
                 guild, uid, key,
-                f"🔗 {SEC_MODULES[key][0]}: لینکی نارد لە {message.channel.mention}"
+                f"🔗 Posted a link in {message.channel.mention}"
             )
             if not done:
                 try:
                     await message.channel.send(
-                        f"⚠ {message.author.mention} نابێت لینک بنێریت.", delete_after=6)
+                        f"⚠ {message.author.mention}, links are not allowed.", delete_after=6)
                 except Exception:
                     pass
             return
 
-    # ---- message spam ----
+    # ---- message spam (same chat) ----
     m = mods["spam"]
     if m["enabled"] and not skip("spam"):
         now = time.time()
@@ -2195,16 +2282,27 @@ async def sec_on_message(message):
         if len(dq) > m["limit"]:
             msgs = [x[1] for x in dq]
             dq.clear()
-            by_ch = defaultdict(list)
-            for x in msgs:
-                by_ch[x.channel].append(x)
-            for ch, lst in by_ch.items():
-                try:
-                    await ch.delete_messages(lst)
-                except Exception:
-                    pass
-            sec_add_detail(guild.id, uid, f"💬 {len(msgs)} نامەی نارد لە {m['seconds']} چرکەدا")
+            await sec_bulk_delete(msgs)
+            sec_add_detail(guild.id, uid, f"💬 {len(msgs)} messages in {m['seconds']}s")
             await sec_punish(guild, uid, "spam", len(msgs))
+            return
+
+    # ---- fast spam across different chats ----
+    m = mods["multi_chat"]
+    if m["enabled"] and not skip("multi_chat"):
+        now = time.time()
+        win = m["seconds"] if m["seconds"] > 0 else 10
+        dq = _sec_multi[(guild.id, uid)]
+        dq.append((now, message))
+        while dq and now - dq[0][0] > win:
+            dq.popleft()
+        chans = {x[1].channel.id for x in dq}
+        if len(chans) > m["limit"]:
+            msgs = [x[1] for x in dq]
+            dq.clear()
+            await sec_bulk_delete(msgs)
+            sec_add_detail(guild.id, uid, f"🌐 {len(msgs)} messages in {len(chans)} different chats")
+            await sec_punish(guild, uid, "multi_chat", len(chans))
 
 
 # ---------------------------------------------------------
@@ -2217,7 +2315,7 @@ async def sec_on_channel_create(channel):
         return
     entry = await sec_audit(g, [discord.AuditLogAction.channel_create], channel.id)
     if entry and entry.user:
-        await sec_register(g, entry.user.id, "chan_create", f"📁 چەناڵی `{channel.name}` دروست کرد")
+        await sec_register(g, entry.user.id, "chan_create", f"📁 Created channel `{channel.name}`")
 
 
 async def sec_on_channel_delete(channel):
@@ -2226,7 +2324,7 @@ async def sec_on_channel_delete(channel):
         return
     entry = await sec_audit(g, [discord.AuditLogAction.channel_delete], channel.id)
     if entry and entry.user:
-        await sec_register(g, entry.user.id, "chan_delete", f"🗑️ چەناڵی `#{channel.name}` سڕییەوە")
+        await sec_register(g, entry.user.id, "chan_delete", f"🗑️ Deleted channel `#{channel.name}`")
 
 
 async def sec_on_channel_update(before, after):
@@ -2235,14 +2333,14 @@ async def sec_on_channel_update(before, after):
         entry = await sec_audit(g, [discord.AuditLogAction.channel_update], after.id)
         if entry and entry.user:
             await sec_register(g, entry.user.id, "chan_name",
-                               f"✏️ ناوی چەناڵی `{before.name}` گۆڕی بۆ `{after.name}`")
+                               f"✏️ Renamed channel `{before.name}` → `{after.name}`")
     if before.overwrites != after.overwrites and sec_mod_on(g, "chan_perm"):
         entry = await sec_audit(g, [discord.AuditLogAction.overwrite_update,
                                     discord.AuditLogAction.overwrite_create,
                                     discord.AuditLogAction.overwrite_delete], after.id)
         if entry and entry.user:
             await sec_register(g, entry.user.id, "chan_perm",
-                               f"🔐 پێرمشنی چەناڵی {after.mention} گۆڕی")
+                               f"🔐 Changed permissions of {after.mention}")
 
 
 async def sec_on_role_create(role):
@@ -2251,7 +2349,7 @@ async def sec_on_role_create(role):
         return
     entry = await sec_audit(g, [discord.AuditLogAction.role_create], role.id)
     if entry and entry.user:
-        await sec_register(g, entry.user.id, "role_create", f"➕ ڕۆڵی `{role.name}` دروست کرد")
+        await sec_register(g, entry.user.id, "role_create", f"➕ Created role `{role.name}`")
 
 
 async def sec_on_role_delete(role):
@@ -2260,7 +2358,7 @@ async def sec_on_role_delete(role):
         return
     entry = await sec_audit(g, [discord.AuditLogAction.role_delete], role.id)
     if entry and entry.user:
-        await sec_register(g, entry.user.id, "role_delete", f"🗑️ ڕۆڵی `{role.name}` سڕییەوە")
+        await sec_register(g, entry.user.id, "role_delete", f"🗑️ Deleted role `{role.name}`")
 
 
 async def sec_on_role_update(before, after):
@@ -2271,12 +2369,12 @@ async def sec_on_role_update(before, after):
         entry = await sec_audit(g, [discord.AuditLogAction.role_update], after.id)
         if entry and entry.user:
             await sec_register(g, entry.user.id, "role_name",
-                               f"✏️ ناوی ڕۆڵی `{before.name}` گۆڕی بۆ `{after.name}`")
+                               f"✏️ Renamed role `{before.name}` → `{after.name}`")
     if before.permissions != after.permissions and sec_mod_on(g, "role_perm"):
         entry = await sec_audit(g, [discord.AuditLogAction.role_update], after.id)
         if entry and entry.user:
             await sec_register(g, entry.user.id, "role_perm",
-                               f"🔐 پێرمشنی ڕۆڵی `{after.name}` گۆڕی")
+                               f"🔐 Changed role permissions: `{after.name}`")
 
 
 async def sec_on_ban(guild, user):
@@ -2285,7 +2383,7 @@ async def sec_on_ban(guild, user):
     entry = await sec_audit(guild, [discord.AuditLogAction.ban], user.id)
     uid = sec_executor_id(entry, "ban", user.id)
     if uid:
-        await sec_register(guild, uid, "ban", f"🔨 {user} (`{user.id}`) ی Ban کرد")
+        await sec_register(guild, uid, "ban", f"🔨 Banned {user} (`{user.id}`)")
 
 
 async def sec_on_member_remove(member):
@@ -2294,7 +2392,7 @@ async def sec_on_member_remove(member):
         return
     entry = await sec_audit(g, [discord.AuditLogAction.kick], member.id)
     if entry and entry.user:
-        await sec_register(g, entry.user.id, "kick", f"👢 {member} (`{member.id}`) ی Kick کرد")
+        await sec_register(g, entry.user.id, "kick", f"👢 Kicked {member} (`{member.id}`)")
 
 
 async def sec_on_member_join(member):
@@ -2310,7 +2408,7 @@ async def sec_on_member_join(member):
         await member.kick(reason="Security: Anti-Bot Add")
     except Exception:
         pass
-    await sec_register(g, entry.user.id, "bot_add", f"🤖 بۆتی {member} (`{member.id}`) ی زیادکرد (دەرکرا)")
+    await sec_register(g, entry.user.id, "bot_add", f"🤖 Added bot {member} (`{member.id}`) — removed")
 
 
 bot.add_listener(sec_on_message, "on_message")
@@ -2334,8 +2432,10 @@ def sec_main_embed(guild):
     lines = []
     for k, (label, *_rest) in SEC_MODULES.items():
         m = s["modules"][k]
+        pm = m.get("punish", "default")
         lines.append(
             f"{'🟢' if m['enabled'] else '🔴'} **{label}** — `{m['limit']}` / `{m['seconds']}s` / `{m['timeout']}m`"
+            + (f" · {SEC_PUNISH_LABELS[pm]}" if pm != "default" else "")
             + (" 🎭" if m["remove_roles"] else "")
         )
     e = discord.Embed(
@@ -2371,6 +2471,10 @@ def sec_module_embed(guild, key):
     e.add_field(name="Seconds", value=f"`{m['seconds']}`")
     e.add_field(name="Timeout (خولەک)", value=f"`{m['timeout']}`")
     e.add_field(name="Remove Roles", value="🎭 بەڵێ" if m["remove_roles"] else "نەخێر")
+    pm = m.get("punish", "default")
+    e.add_field(name="Punishment",
+                value=(f"Default ({SEC_PUNISH_LABELS[get_sec(guild.id)['punish']]})" if pm == "default"
+                       else SEC_PUNISH_LABELS[pm]))
     wl = f"👤 {len(m['wl_users'])} | 🎭 {len(m['wl_roles'])}"
     if key in SEC_MSG_MODULES:
         wl += f" | 💬 {len(m['wl_channels'])}"
@@ -2516,6 +2620,9 @@ class SecModuleView(SecBaseView):
         self.toggle.style = discord.ButtonStyle.danger if on else discord.ButtonStyle.success
         self.roles_btn.label = "Remove Roles: " + ("ON" if mm["remove_roles"] else "OFF")
         self.roles_btn.style = discord.ButtonStyle.success if mm["remove_roles"] else discord.ButtonStyle.secondary
+        pm = mm.get("punish", "default")
+        self.punish_btn.label = "Punish: " + (
+            f"Default ({SEC_PUNISH_LABELS[get_sec(guild.id)['punish']]})" if pm == "default" else SEC_PUNISH_LABELS[pm])
 
     @discord.ui.button(label="Toggle")
     async def toggle(self, interaction, button):
@@ -2530,6 +2637,17 @@ class SecModuleView(SecBaseView):
     async def roles_btn(self, interaction, button):
         m = get_sec(self.guild.id)["modules"][self.key]
         m["remove_roles"] = not m["remove_roles"]
+        save_config()
+        await interaction.response.edit_message(
+            embed=sec_module_embed(self.guild, self.key),
+            view=SecModuleView(self.guild, self.author_id, self.key))
+
+    @discord.ui.button(label="Punishment", style=discord.ButtonStyle.primary, row=1)
+    async def punish_btn(self, interaction, button):
+        m = get_sec(self.guild.id)["modules"][self.key]
+        cur = m.get("punish", "default")
+        i = SEC_MOD_PUNISH_ORDER.index(cur) if cur in SEC_MOD_PUNISH_ORDER else 0
+        m["punish"] = SEC_MOD_PUNISH_ORDER[(i + 1) % len(SEC_MOD_PUNISH_ORDER)]
         save_config()
         await interaction.response.edit_message(
             embed=sec_module_embed(self.guild, self.key),
@@ -4089,7 +4207,7 @@ async def counting_cmd(interaction: discord.Interaction):
 # 40. SECURITY: وایت لیستی تایبەت بە هەر بەشێک
 # =========================================================
 
-SEC_MSG_MODULES = {"spam", "mention", "invite", "link"}
+SEC_MSG_MODULES = {"spam", "app_spam", "multi_chat", "mention", "invite", "link"}
 
 
 def sec_mod_exempt(guild, uid, key, channel=None):
