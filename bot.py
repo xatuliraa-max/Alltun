@@ -7699,6 +7699,9 @@ CC_MEDIA_DIR = os.path.join(os.path.dirname(CONFIG_FILE) or ".", "cmd_media")
 CC_MAX = 100
 CC_IMG_MAX = 8 * 1024 * 1024
 CC_IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+CC_VID_MAX = 50 * 1024 * 1024      # سنووری ڤیدیۆ (هەروەها نابێت لە سنووری سێرڤەر زیاتر بێت)
+CC_VID_EXT = {"video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm"}
+CC_VID_BY_NAME = {".mp4": "mp4", ".mov": "mov", ".webm": "webm"}
 CC_DISCORD_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
 _CMD_ID_RE = re.compile(r"<@!?\d{15,22}>|\d{15,22}")
 
@@ -7780,7 +7783,7 @@ def cc_read_file(rel):
 def cc_record_files(rec):
     paths = set()
     box = rec.get("box") or {}
-    for k in ("image", "thumb"):
+    for k in ("image", "thumb", "video"):
         if box.get(k):
             paths.add(box[k]["path"])
     for part in rec.get("parts") or []:
@@ -7826,7 +7829,7 @@ def cc_box_embed(box, user_mention=""):
 
 
 def cc_box_is_empty(box):
-    return not any(box.get(k) for k in ("title", "desc", "footer", "image", "thumb", "content"))
+    return not any(box.get(k) for k in ("title", "desc", "footer", "image", "thumb", "content", "video"))
 
 
 def cc_box_has_embed(box):
@@ -7842,7 +7845,7 @@ def cc_box_message(box, user_mention, loader):
     if cc_box_has_embed(box):
         kw["embed"] = cc_box_embed(box, user_mention)
     files = []
-    for key in ("image", "thumb"):
+    for key in ("image", "thumb", "video"):
         item = box.get(key)
         if item:
             data = loader(item)
@@ -8373,7 +8376,7 @@ class CcBoxView(CcAccessBase):
             mark = lambda k: "✅" if b.get(k) else "⬜"
             info.description = (
                 f"✏️ سەردێڕ {mark('title')} ⋅ تێکست {mark('desc')} ⋅ خوارەوە {mark('footer')} ⋅ دەرەوە {mark('content')}\n"
-                f"🖼 وێنەی گەورە {mark('image')} ⋅ 🔳 وێنەی بچووک {mark('thumb')}\n"
+                f"🖼 وێنەی گەورە {mark('image')} ⋅ 🔳 وێنەی بچووک {mark('thumb')} ⋅ 🎬 ڤیدیۆ {mark('video')}\n"
                 f"🎨 لێوار: {'سپی' if b.get('color') is None else '#%06X' % b['color']}\n\n"
                 "یان 📥 دابگرە بۆ کۆپیکردنی نامەیەک (وەک ئەوەی `/song-texts`)")
         info.description += f"\n↩️ ڕیپلەی نووسەر: **{'بەڵێ' if self.reply_to else 'نەخێر'}**"
@@ -8384,8 +8387,10 @@ class CcBoxView(CcAccessBase):
         await interaction.response.send_modal(CcBoxTextModal(self))
 
     async def _upload(self, interaction, key):
+        is_video = key == "video"
         await interaction.response.send_message(
-            "📤 وێنەکە لەم کەناڵە بنێرە (١٢٠ چرکە)", ephemeral=True)
+            "📤 ڤیدیۆکە لەم کەناڵە بنێرە (MP4 / MOV / WEBM ⋅ ١٢٠ چرکە)" if is_video
+            else "📤 وێنەکە لەم کەناڵە بنێرە (١٢٠ چرکە)", ephemeral=True)
 
         def check(m):
             return m.author.id == self.author_id and m.channel.id == interaction.channel_id and m.attachments
@@ -8402,22 +8407,31 @@ class CcBoxView(CcAccessBase):
             await tell("⏱ کات بەسەرچوو، دووبارە هەوڵ بدەوە"); return
         att = m.attachments[0]
         ct = (att.content_type or "").split(";")[0].lower()
-        if ct not in CC_IMG_EXT:
-            await tell("❌ تەنها وێنە (PNG / JPG / WEBP / GIF)"); return
-        if att.size > CC_IMG_MAX:
-            await tell("❌ وێنەکە گەورەترە لە 8 MB"); return
+        if is_video:
+            ext = CC_VID_EXT.get(ct) or CC_VID_BY_NAME.get(os.path.splitext(att.filename)[1].lower())
+            if not ext:
+                await tell("❌ تەنها ڤیدیۆ (MP4 / MOV / WEBM)"); return
+            limit = min(CC_VID_MAX, self.guild.filesize_limit)
+            if att.size > limit:
+                await tell(f"❌ ڤیدیۆکە گەورەترە لە {limit // (1024 * 1024)} MB"); return
+        else:
+            ext = CC_IMG_EXT.get(ct)
+            if not ext:
+                await tell("❌ تەنها وێنە (PNG / JPG / WEBP / GIF)"); return
+            if att.size > CC_IMG_MAX:
+                await tell("❌ وێنەکە گەورەترە لە 8 MB"); return
         try:
             data = await att.read()
         except Exception:
-            await tell("❌ نەتوانرا وێنەکە وەربگیرێت"); return
+            await tell("❌ نەتوانرا فایلەکە وەربگیرێت"); return
         try:
             await m.delete()
         except Exception:
             pass
         self.use_builder()
-        self.box[key] = {"data": data, "ext": CC_IMG_EXT[ct]}
+        self.box[key] = {"data": data, "ext": ext}
         await self.refresh()
-        await tell("✅ وێنە وەرگیرا")
+        await tell("✅ ڤیدیۆ وەرگیرا" if is_video else "✅ وێنە وەرگیرا")
 
     @discord.ui.button(label="وێنەی گەورە", emoji="🖼", style=discord.ButtonStyle.secondary, row=0)
     async def image_btn(self, interaction, button):
@@ -8436,6 +8450,15 @@ class CcBoxView(CcAccessBase):
     @discord.ui.button(label="لە نامەیەک", emoji="📥", style=discord.ButtonStyle.secondary, row=1)
     async def import_btn(self, interaction, button):
         await interaction.response.send_modal(CcBoxImportModal(self))
+
+    @discord.ui.button(label="ڤیدیۆ", emoji="🎬", style=discord.ButtonStyle.secondary, row=1)
+    async def video_btn(self, interaction, button):
+        await self._upload(interaction, "video")
+
+    @discord.ui.button(label="لابردنی ڤیدیۆ", emoji="🗑", style=discord.ButtonStyle.secondary, row=1)
+    async def novid_btn(self, interaction, button):
+        self.box.pop("video", None)
+        await interaction.response.edit_message(**self.panel(), view=self)
 
     @discord.ui.button(label="ڕیپلەی", emoji="↩️", style=discord.ButtonStyle.secondary, row=1)
     async def reply_btn(self, interaction, button):
@@ -8480,7 +8503,7 @@ class CcBoxView(CcAccessBase):
                 rec["parts"] = self.parts
             else:
                 box = dict(self.box)
-                for key in ("image", "thumb"):
+                for key in ("image", "thumb", "video"):
                     item = box.get(key)
                     if item and "data" in item:
                         box[key] = {"path": cc_save_file(self.guild.id, item["data"], item["ext"]), "ext": item["ext"]}
