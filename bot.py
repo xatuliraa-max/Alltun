@@ -9415,11 +9415,28 @@ def flt_normalize(text):
     return " ".join(t.split())
 
 
+# ئیمۆجی و ستیکەر و مەنشن هەقیان بە وشە نییە: لە پشکنین دەردەهێنرێن
+_FLT_SKIP_RX = re.compile(
+    r"<a?:\w+:\d+>"                        # ئیمۆجی تایبەت  <:ناو:ئایدی>
+    r"|<(?:@[!&]?|#)\d+>|<id:[^>\s]+>"      # مەنشنی کەس / ڕۆڵ / کەناڵ
+    r"|</[^>\s]+:\d+>"                      # مەنشنی سلاش
+    r"|(?<!\w):[A-Za-z0-9_+\-]{2,32}:(?!\w)"  # :shortcode:
+    "|[\u2190-\u21ff\u2300-\u23ff\u25a0-\u27bf\u2900-\u297f\u2b00-\u2bff"
+    "\U0001f000-\U0001f0ff\U0001f300-\U0001faff\ufe0f\u200d\u20e3\U000e0020-\U000e007f]"
+)
+
+
+def flt_clean(content):
+    return _FLT_SKIP_RX.sub(" ", content)
+
+
 def flt_find(words, content, inside=False):
     """یەکەم وشەی قەدەغەکراو کە لە نامەکەدا هەیە، یان None"""
     if not words or not content:
         return None
-    base = flt_normalize(content)
+    base = flt_normalize(flt_clean(content))
+    if not base:
+        return None
     # پیتی دووبارەکراوە (baaaad -> bad)
     texts = (base, re.sub(r"(.)\1{2,}", r"\1", base))
     for word in words:
