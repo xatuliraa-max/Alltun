@@ -6738,13 +6738,15 @@ HELP_COLOR = discord.Color.from_rgb(250, 205, 235)
 BOT_BIO = (
     "Server Management & Activity Bot\n"
     "\n"
-    "🛡 **Moderation:** Mute ⋆ Bfra ⋆ Safika\n"
-    "🔐 **Security:** Anti-Nuke ⋆ Logs\n"
-    "✨ **Fun:** XP ⋆ Ship ⋆ Song Texts\n"
-    "📖 **Help:** /help\n"
+    "**Moderation**\n"
+    " **Security**\n"
     "\n"
-    "👑 **Developer:** 𝗱𝘂𝗱𝘂𝘂"
-)[:400]
+    "📖 **Help:** {help}"
+)
+
+
+def bio_text(help_cmd):
+    return BOT_BIO.replace("{help}", help_cmd)[:400]
 
 HELP_SECTIONS = {
     "home": ("📖", "سەرەتا"),
@@ -6886,8 +6888,18 @@ async def set_bot_bio():
     _bio_done = True
     try:
         from discord.http import Route
-        await bot.http.request(Route("PATCH", "/applications/@me"), json={"description": BOT_BIO})
-        print(f"Bot bio updated [build v3] first line: {BOT_BIO.splitlines()[0]}", flush=True)
+        # /help وەک مەنشنی سلاش (شین و کلیککراو): </help:ئایدی>
+        help_cmd = "/help"
+        try:
+            for c in await bot.tree.fetch_commands():
+                if c.name == "help":
+                    help_cmd = f"</help:{c.id}>"
+                    break
+        except Exception as ex:
+            print(f"bio: could not fetch /help id: {ex}", flush=True)
+        text = bio_text(help_cmd)
+        await bot.http.request(Route("PATCH", "/applications/@me"), json={"description": text})
+        print(f"Bot bio updated: {text!r}", flush=True)
     except Exception as ex:
         print(f"bio update failed: {ex}", flush=True)
 
